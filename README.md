@@ -53,9 +53,11 @@
 ## 目录
 
 ```
-server/   Next.js 16 + PGlite 服务端（53+ 个 /api/watch 路由）
-watch/    Vela 快应用源码（aiot-toolkit 构建 rpk）
-docs/     使用文档、部署说明
+server/           Next.js 16 + PGlite 服务端 4.14.51（含 forward-media 等全部 /api/watch 路由）
+client/           手表端 4.14.51（versionCode 151）发布包解包内容（aiot-toolkit 2.0.5 PRODUCTION 构建模块 + manifest + 资源）
+client-readable/  手表端 4.14.51 对应的 JS 美化可读版（便于阅读/检索逻辑）
+watch/            早期 4.0 版小米 Vela `.ux` 重写工程（与 4.14.51 快应用客户端不同基线）
+docs/             使用文档、部署说明
 ```
 
 ## 快速开始
@@ -74,6 +76,8 @@ npm run dev               # 开发
 其它部署方式见 `server/deploy/部署说明.md`、`server/deploy-free/README.md`（Docker / Debian / 免费主机）。
 
 ### 手表端
+
+4.14.51 手表端（`com.qqrt.band`，`versionName: 4.14.51` / `versionCode: 151`）在 `client/`（解包构建模块与资源）与 `client-readable/`（美化可读版）。发布包中未附 `.ux` 单文件原工程；如需查看逻辑请阅读 `client-readable/`，详见 [`client/README.md`](./client/README.md)。早期 Vela `.ux` 重写工程在 `watch/`：
 
 ```bash
 cd watch
