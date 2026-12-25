@@ -77,8 +77,36 @@ async function call<T>(userId: string, fn: (bot: ReturnType<typeof requireBot>) 
 
 /* ---------------- 只读接口 ---------------- */
 
+/**
+ * 获取用户基本信息（官方 2026-11-16 新增）。
+ *   GET /v2/users/{user_openid}/info
+ *   → { username, avatar, union_openid, allow_proactive_msg }
+ * 频率限制 10 QPS；无好友关系返回 40184001。
+ * 用途：私聊/好友资料在缓存缺头像或昵称时，在线补全。
+ */
+export function getUserInfo(userId: string, openid: string) {
+  return call(userId, (bot) =>
+    bot.api.get(`/v2/users/${encodeURIComponent(openid)}/info`),
+  );
+}
+
 export function getGroupInfo(userId: string, g: string) {
   return call(userId, (bot) => bot.api.get(`/v2/groups/${encodeURIComponent(g)}/info`));
+}
+
+/**
+ * 查询群公告列表。
+ *   GET /v2/groups/{group_openid}/announces?cursor=&limit=
+ *   → { announces: [{ content, publish_time, pinned, publisher_openid,
+ *                     publisher_name, read_count, images, type }], next_cursor }
+ * type: announcement-公告 / instruction-入群须知；按时间倒序，入群须知恒在首页且置顶。
+ * 频率 30 QPS；该接口仅白名单机器人可用（错误码 11253）。
+ */
+export function getGroupAnnouncements(userId: string, g: string, cursor = "", limit = 20) {
+  const size = Math.min(Math.max(Number(limit) || 20, 1), 50);
+  return call(userId, (bot) =>
+    bot.api.get(`/v2/groups/${encodeURIComponent(g)}/announces`, { cursor, limit: size }),
+  );
 }
 
 export function getBotState(userId: string, g: string) {

@@ -1,4 +1,4 @@
-import { listGroupMembers } from "@/server/botManager";
+import { listGroupMembers } from "@/server/platformManager";
 import { fail, ok, requireUser } from "@/server/httpUtil";
 import { parseConversationId } from "@/server/repo";
 

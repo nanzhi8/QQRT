@@ -1,6 +1,6 @@
-import { createSession, loginUser } from "@/lib/auth";
+import { createSession, isBindOverdue, loginUser } from "@/lib/auth";
 import { authRateLimit } from "@/lib/rateLimit";
-import { statusPayload } from "@/server/botManager";
+import { statusPayload } from "@/server/platformManager";
 import { fail, ok } from "@/server/httpUtil";
 
 export const runtime = "nodejs";
@@ -17,6 +17,13 @@ async function handle(req: Request, username: string | undefined, password: stri
     }
     authRateLimit(req, username);
     const user = await loginUser(username, password);
+    // 强制绑定：逾期未绑定 GitHub 账号或 QQ 邮箱的账号禁止在手表端登录
+    if (isBindOverdue(user)) {
+      return fail(
+        new Error("绑定限期已过，请先在网页控制台绑定 GitHub 账号或 QQ 邮箱后再登录手表"),
+        403,
+      );
+    }
     const session = await createSession(user.id, "watch-rtos");
     const bot = await statusPayload(user.id).catch(() => null);
     return ok({ token: session.token, userId: user.id, username: user.username, bot });

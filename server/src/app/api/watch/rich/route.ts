@@ -1,4 +1,4 @@
-import { sendRichText } from "@/server/botManager";
+import { sendRichText } from "@/server/platformManager";
 import { fail, ok, requireUser } from "@/server/httpUtil";
 import { outPathFor } from "@/server/media";
 import { parseConversationId, type Scope } from "@/server/repo";

@@ -1,7 +1,8 @@
-import { sendText } from "@/server/botManager";
+import { sendText } from "@/server/platformManager";
 import { fail, ok, requireUser } from "@/server/httpUtil";
 import { parseConversationId } from "@/server/repo";
 import { watchMessageJson } from "@/server/watch";
+import { BOT_PREFIX, deliverBotMessage } from "@/server/watchBots";
 import type { MessageRow } from "@/db/schema";
 
 export const runtime = "nodejs";
@@ -24,6 +25,11 @@ async function handle(req: Request, useQuery: boolean) {
   const parsed = parseConversationId(conversationId);
   if (!parsed) return fail(new Error("会话 ID 无效"), 400);
   try {
+    // 同服务器机器人好友：不走 QQ 网关，服务端本地直投到双方会话
+    if (parsed.scope === "c2c" && parsed.peerId.startsWith(BOT_PREFIX)) {
+      const { row } = await deliverBotMessage(user.id, conversationId, text);
+      return ok({ message: watchMessageJson(row) });
+    }
     const message = await sendText(user.id, parsed.scope, parsed.peerId, { text, replyTo, mentions });
     return ok({ message: watchMessageJson(message as unknown as MessageRow) });
   } catch (e) {

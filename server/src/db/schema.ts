@@ -13,6 +13,11 @@ export const users = pgTable("users", {
   username: text("username").notNull().unique(),
   passwordHash: text("password_hash").notNull(),
   createdAt: bigint("created_at", { mode: "number" }).notNull(),
+  // 强制绑定：GitHub 账号 / QQ 邮箱，二选一；bindDeadline 为绑定截止时间戳（ms）。
+  // 新用户注册后 10 天，存量（老）用户迁移时给 15 天。
+  github: text("github"),
+  qqEmail: text("qq_email"),
+  bindDeadline: bigint("bind_deadline", { mode: "number" }),
 });
 
 export const sessions = pgTable("sessions", {
@@ -73,6 +78,10 @@ export interface ReplyRef {
   localId?: string;
   preview: string;
   senderName?: string | null;
+  /** 被引用文件的文件名（引用详情展示用）。 */
+  filename?: string | null;
+  /** 被引用消息类型（file / image / video 等）。 */
+  msgType?: string | null;
 }
 
 export const messages = pgTable(
@@ -167,6 +176,28 @@ export const joinRequests = pgTable(
   (t) => [uniqueIndex("join_req_idx").on(t.userId, t.joinRequestId), index("join_req_user_idx").on(t.userId, t.createdAt)],
 );
 
+/**
+ * AI（AstrBot）调用用量记录：每次入站消息触发 AI 回复时记一条，
+ * 供用户自己与管理后台统计用量、做配额限制。所有表按 user_id 隔离。
+ */
+export const aiUsage = pgTable(
+  "ai_usage",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id").notNull(),
+    conversationId: text("conversation_id").notNull(),
+    scope: text("scope").notNull(), // c2c | group
+    ok: integer("ok").notNull().default(1), // 1 成功 0 失败
+    promptChars: integer("prompt_chars").notNull().default(0),
+    replyChars: integer("reply_chars").notNull().default(0),
+    latencyMs: integer("latency_ms").notNull().default(0),
+    error: text("error"),
+    model: text("model"),
+    createdAt: bigint("created_at", { mode: "number" }).notNull(),
+  },
+  (t) => [index("ai_usage_user_time_idx").on(t.userId, t.createdAt)],
+);
+
 export type User = InferSelectModel<typeof users>;
 export type SessionRow = InferSelectModel<typeof sessions>;
 export type ConversationRow = InferSelectModel<typeof conversations>;
@@ -175,3 +206,4 @@ export type ContactRow = InferSelectModel<typeof contacts>;
 export type FriendEventRow = InferSelectModel<typeof friendEvents>;
 export type GroupRobotEventRow = InferSelectModel<typeof groupRobotEvents>;
 export type JoinRequestRow = InferSelectModel<typeof joinRequests>;
+export type AiUsageRow = InferSelectModel<typeof aiUsage>;

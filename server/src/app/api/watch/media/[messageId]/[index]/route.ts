@@ -4,7 +4,7 @@ import { appError } from "@/lib/errors";
 import { getCached, sanitizeName } from "@/server/media";
 import { fail, requireUser } from "@/server/httpUtil";
 import { getMessage } from "@/server/repo";
-import { processWatchAudio, processWatchImage, watchMediaKind } from "@/server/watchMedia";
+import { processWatchAudio, processWatchClarity, processWatchImage, watchMediaKind } from "@/server/watchMedia";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,6 +17,7 @@ export const maxDuration = 300;
 export async function GET(req: Request, { params }: { params: Promise<{ messageId: string; index: string }> }) {
   try {
     const user = await requireUser(req);
+    const url = new URL(req.url);
     const { messageId, index } = await params;
     const idx = Number(index);
     if (!Number.isInteger(idx) || idx < 0) throw appError("INVALID_REQUEST", "无效的附件序号", "");
@@ -31,7 +32,10 @@ export async function GET(req: Request, { params }: { params: Promise<{ messageI
     let contentType: string;
 
     if (kind === "image") {
-      const img = await processWatchImage(message, idx, att);
+      const p = Number(url.searchParams.get("p") || 0);
+      const img = [120, 240, 360, 480].includes(p)
+        ? await processWatchClarity(message, idx, att, p)
+        : await processWatchImage(message, idx, att);
       filePath = img.path;
       contentType = img.contentType;
     } else if (kind === "audio") {

@@ -60,13 +60,29 @@ CREATE TABLE IF NOT EXISTS "users" (
   "password_hash" text NOT NULL, "created_at" bigint NOT NULL,
   CONSTRAINT "users_username_unique" UNIQUE("username")
 );
+-- 强制绑定：增量加列（幂等），老库平滑升级
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "github" text;
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "qq_email" text;
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "bind_deadline" bigint;
 CREATE INDEX IF NOT EXISTS "conv_user_time_idx" ON "conversations" ("user_id","last_message_at");
 CREATE UNIQUE INDEX IF NOT EXISTS "friend_ev_idx" ON "friend_events" ("user_id","openid");
 CREATE INDEX IF NOT EXISTS "group_robot_ev_idx" ON "group_robot_events" ("user_id","created_at");
 CREATE UNIQUE INDEX IF NOT EXISTS "join_req_idx" ON "join_requests" ("user_id","join_request_id");
+CREATE TABLE IF NOT EXISTS "ai_usage" (
+  "id" text PRIMARY KEY NOT NULL, "user_id" text NOT NULL, "conversation_id" text NOT NULL,
+  "scope" text NOT NULL, "ok" integer DEFAULT 1 NOT NULL, "prompt_chars" integer DEFAULT 0 NOT NULL,
+  "reply_chars" integer DEFAULT 0 NOT NULL, "latency_ms" integer DEFAULT 0 NOT NULL,
+  "error" text, "model" text, "created_at" bigint NOT NULL
+);
+CREATE INDEX IF NOT EXISTS "ai_usage_user_time_idx" ON "ai_usage" ("user_id","created_at");
 CREATE INDEX IF NOT EXISTS "join_req_user_idx" ON "join_requests" ("user_id","created_at");
 CREATE INDEX IF NOT EXISTS "msg_conv_idx" ON "messages" ("user_id","conversation_id","seq");
 CREATE UNIQUE INDEX IF NOT EXISTS "msg_qq_idx" ON "messages" ("user_id","qq_message_id");
+-- 强制绑定宽限期 3650 天（约 10 年）：
+-- (1) 历史 NULL 用户补填；(2) 所有非 admin 用户统一延长到「现在 + 3650 天」，
+-- 避免邮箱验证码通道故障时老用户被误锁号。此 UPDATE 幂等（重复执行结果一致）。
+UPDATE "users" SET "bind_deadline" = (EXTRACT(EPOCH FROM now()) * 1000)::bigint + 315360000000 WHERE "bind_deadline" IS NULL;
+UPDATE "users" SET "bind_deadline" = (EXTRACT(EPOCH FROM now()) * 1000)::bigint + 315360000000 WHERE "username" <> 'admin';
 `;
 
 type GlobalWithSchema = typeof globalThis & { __qqrtSchemaReady?: Promise<void> };

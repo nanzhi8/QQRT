@@ -605,6 +605,157 @@ export function watchVideoSegmentPath(message: MessageRow, index: number, seg: n
   }
 }
 
+export interface WatchVideoFrames {
+  path: string;
+  contentType: string;
+  width: number;
+  height: number;
+  count: number;
+}
+
+/**
+ * 视频「多帧缩略图」：从视频里等间距抽 4 帧，横向拼成一张雪碧图。
+ * 手表聊天页用它做视频封面预览 —— 一眼能看到视频里几个不同画面，
+ * 而不是干巴巴一个 [视频] 字样。结果按 messageId-index 落盘缓存。
+ */
+export async function processWatchVideoFrames(message: MessageRow, index: number, att: AttachmentMeta): Promise<WatchVideoFrames> {
+  return withInflight(`vf:${message.id}:${index}`, () => processWatchVideoFramesInner(message, index, att));
+}
+
+async function processWatchVideoFramesInner(message: MessageRow, index: number, att: AttachmentMeta): Promise<WatchVideoFrames> {
+  ensureDirs();
+  const outPath = `${watchBase(message.id, index)}-frames.jpg`;
+  if (fs.existsSync(outPath) && fs.statSync(outPath).size > 0) {
+    return { path: outPath, contentType: "image/jpeg", width: 320, height: 80, count: 4 };
+  }
+
+  const local = await ensureLocal(message, index, att);
+  const N = 4;
+  const cell = 80; // 每帧 80x80，拼成 320x80
+
+  // 探测时长，用于等间距取帧；探测失败退化为「从头取前 N 秒」。
+  let duration = 0;
+  try {
+    const out = await execFileAsync("ffprobe", [
+      "-v", "error", "-show_entries", "format=duration",
+      "-of", "default=nw=1:nk=1", local.path,
+    ], { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
+    duration = Math.max(0, Number(out.stdout.trim()) || 0);
+  } catch {
+    /* ffprobe 不可用 */
+  }
+
+  // 用 fps 滤镜从整段视频均匀取 N 帧再 tile 成一行。
+  // fps=N/duration 让整段视频只产出约 N 帧；tile=Nx1 拼成横向雪碧图。
+  // duration 未知时用 fps=1（每秒 1 帧，取前几帧）。
+  const fps = duration > 0 ? (N / duration) : 1;
+  const vf = `fps=${fps.toFixed(4)},scale=${cell}:${cell}:force_original_aspect_ratio=decrease,pad=${cell}:${cell}:(ow-iw)/2:(oh-ih)/2:color=black,tile=${N}x1:padding=0:margin=0`;
+  try {
+    await execFileAsync("ffmpeg", [
+      "-y", "-i", local.path, "-vf", vf,
+      "-frames:v", "1", "-q:v", "5", "-f", "image2", outPath,
+    ], { timeout: 120_000, maxBuffer: 8 * 1024 * 1024 });
+  } catch (e) {
+    // 某些老 ffmpeg 的 tile padding 参数不兼容，退回简化版
+    log.warn("video frames tile failed, retry simple", { messageId: message.id, index, err: String(e) });
+    const vf2 = `fps=${fps.toFixed(4)},scale=${cell}:${cell},tile=${N}x1`;
+    await execFileAsync("ffmpeg", [
+      "-y", "-i", local.path, "-vf", vf2,
+      "-frames:v", "1", "-q:v", "5", "-f", "image2", outPath,
+    ], { timeout: 120_000, maxBuffer: 8 * 1024 * 1024 });
+  }
+
+  if (!fs.existsSync(outPath) || fs.statSync(outPath).size === 0) {
+    throw appError("MEDIA_ERROR", "视频缩略图生成失败", "请稍后重试");
+  }
+  return { path: outPath, contentType: "image/jpeg", width: cell * N, height: cell, count: N };
+}
+
+export interface WatchVideoSeq {
+  /** 帧数 */
+  count: number;
+  /** 建议播放间隔（毫秒） */
+  intervalMs: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * 视频逐帧序列：从整段视频等间隔抽取多帧独立 JPEG（不是拼图），落盘缓存。
+ * 手表 Viewer 逐帧切换 src 形成「逐帧播放」动画。
+ * 抽帧覆盖整段：目标每 0.6s 一帧，长视频自动降帧率保证不超过 90 帧，
+ * 避免手表内存/流量压力。结果按 messageId-index 落盘缓存。
+ */
+export async function processWatchVideoSeq(message: MessageRow, index: number, att: AttachmentMeta): Promise<WatchVideoSeq> {
+  return withInflight(`vseq:${message.id}:${index}`, () => processWatchVideoSeqInner(message, index, att));
+}
+
+async function processWatchVideoSeqInner(message: MessageRow, index: number, att: AttachmentMeta): Promise<WatchVideoSeq> {
+  ensureDirs();
+  const dir = `${watchBase(message.id, index)}-seq`;
+  const metaPath = `${dir}/meta.json`;
+  if (fs.existsSync(metaPath)) {
+    try {
+      const m = JSON.parse(fs.readFileSync(metaPath, "utf8")) as WatchVideoSeq;
+      if (m.count > 0 && fs.existsSync(`${dir}/000.jpg`)) return m;
+    } catch {}
+  }
+
+  const local = await ensureLocal(message, index, att);
+  const animated = isAnimatedAtt(att) || /\.(gif|apng|webp)$/i.test(local.path);
+  let duration = 0;
+  try {
+    const out = await execFileAsync("ffprobe", [
+      "-v", "error", "-show_entries", "format=duration",
+      "-of", "default=nw=1:nk=1", local.path,
+    ], { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
+    duration = Math.max(0, Number(out.stdout.trim()) || 0);
+  } catch {}
+
+  // 抽帧间隔：视频目标 0.6s/帧；GIF 等动图按 10fps 还原动画；
+  // 长视频/大动图自动降帧率保证不超过 90 帧（≤2.5MB 均适用）。
+  const TARGET = animated ? 0.1 : 0.6;
+  const MAX_FRAMES = 90;
+  let step = TARGET;
+  if (duration > TARGET * MAX_FRAMES) step = duration / MAX_FRAMES;
+  const fps = 1 / step;
+  const LONG = 240;
+
+  fs.mkdirSync(dir, { recursive: true });
+  try { for (const f of fs.readdirSync(dir)) if (/\.jpg$/.test(f)) fs.unlinkSync(`${dir}/${f}`); } catch {}
+
+  const vf = `fps=${fps.toFixed(5)},scale=${LONG}:${LONG}:force_original_aspect_ratio=decrease`;
+  try {
+    await execFileAsync("ffmpeg", [
+      "-y", "-i", local.path, "-vf", vf,
+      "-q:v", "6", "-start_number", "0", "-f", "image2", `${dir}/%03d.jpg`,
+    ], { timeout: 180_000, maxBuffer: 16 * 1024 * 1024 });
+  } catch (e) {
+    log.warn("video seq extract failed", { messageId: message.id, index, err: String(e) });
+    throw appError("MEDIA_ERROR", "逐帧生成失败", "请稍后重试");
+  }
+
+  const frames = fs.readdirSync(dir).filter((f) => /^\d+\.jpg$/.test(f)).sort();
+  if (!frames.length) throw appError("MEDIA_ERROR", "逐帧生成失败", "请稍后重试");
+
+  const meta: WatchVideoSeq = {
+    count: frames.length,
+    intervalMs: animated ? 100 : 260,
+    width: LONG,
+    height: LONG,
+  };
+  fs.writeFileSync(metaPath, JSON.stringify(meta));
+  return meta;
+}
+
+/** 取逐帧序列中某一帧（0-based）的落盘文件路径。 */
+export function watchVideoSeqFramePath(message: MessageRow, index: number, frame: number): string {
+  const dir = `${watchBase(message.id, index)}-seq`;
+  const p = `${dir}/${String(frame).padStart(3, "0")}.jpg`;
+  if (!fs.existsSync(p)) throw appError("INVALID_REQUEST", "帧不存在", "");
+  return p;
+}
+
 /** 判断附件在手表端属于哪种媒体。 */
 export function watchMediaKind(att: AttachmentMeta): "image" | "video" | "audio" | "text" | "file" {
   const ct = (att.contentType || "").toLowerCase();
@@ -717,7 +868,8 @@ export async function processWatchOriginal(message: MessageRow, index: number, a
         const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as {
           path: string; contentType: string; width: number; height: number; size: number;
         };
-        if (meta.path && fs.existsSync(meta.path) && meta.size <= 100 * 1024) {
+        const cachedLimit = meta.contentType === "image/gif" ? 1024 * 1024 : 100 * 1024;
+        if (meta.path && fs.existsSync(meta.path) && meta.size <= cachedLimit) {
           return {
             path: meta.path, contentType: meta.contentType,
             size: fs.statSync(meta.path).size, width: meta.width, height: meta.height,
@@ -731,6 +883,20 @@ export async function processWatchOriginal(message: MessageRow, index: number, a
     const local = await ensureLocal(message, index, att);
     const ct = (local.contentType || "").toLowerCase();
     const maxBytes = 100 * 1024;
+
+    // 步骤 0（动图）：GIF 原图本身就是动画格式，直接在 1MB 限制内返回真 GIF，
+    // 保留多帧动画。此前统一走 JPG 重编码会把动图压成静态首帧，用户看不到动画。
+    // 用户要求「小于 1M 都显示真 GIF」，故 GIF 放宽到 1MB（静态图仍守 100KB 硬限制）。
+    // 超过 1MB 的 GIF 降级走下面的静态 JPG 链路（至少能显示）。
+    const isGif = ct === "image/gif" || /\.gif$/i.test(String(att.filename || ""));
+    const gifMaxBytes = 1024 * 1024;
+    if (isGif && fs.statSync(local.path).size <= gifMaxBytes) {
+      const dims = await probeImage(local.path, att);
+      fs.writeFileSync(metaPath, JSON.stringify({
+        path: local.path, contentType: "image/gif", width: dims.width, height: dims.height, size: fs.statSync(local.path).size,
+      }));
+      return { path: local.path, contentType: "image/gif", size: fs.statSync(local.path).size, width: dims.width, height: dims.height };
+    }
 
     // 步骤 1：原图本身就是手表可解析的格式且不超限 → 直接用原图
     if ((ct === "image/png" || ct === "image/jpeg" || ct === "image/jpg") && fs.statSync(local.path).size <= maxBytes) {
@@ -791,4 +957,151 @@ async function probeImage(filePath: string, att: AttachmentMeta): Promise<{ widt
     if (w > 0 && h > 0) return { width: w, height: h };
   } catch { /* fallthrough */ }
   return { width: Number(att.width) || 240, height: Number(att.height) || 240 };
+}
+
+/**
+ * 双击放大专用图：长边严格 ≤480px（2×240），且文件 ≤100KB。
+ *
+ * 与 /api/watch/orig 的区别：orig 在原图本身 ≤100KB 时会直接返回未经缩放的
+ * 高分辨率图片，Vela 手表在双击放大到 2× 视图时解码这类位图会触发内存不足重启。
+ * 这里无条件重编码到 480px 以内，保证放大视图的解码开销可控。
+ */
+export async function processWatchZoom(message: MessageRow, index: number, att: AttachmentMeta): Promise<WatchImage> {
+  return withInflight(`z:${message.id}:${index}`, async () => {
+    ensureDirs();
+    const base = watchBase(message.id, index);
+    const outPath = `${base}.zoom.jpg`;
+    const metaPath = `${base}.zoom.json`;
+    if (fs.existsSync(metaPath)) {
+      try {
+        const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as {
+          path: string; contentType: string; width: number; height: number; size: number;
+        };
+        if (meta.path && fs.existsSync(meta.path) && meta.size <= 100 * 1024 && meta.width <= 480 && meta.height <= 480) {
+          return {
+            path: meta.path, contentType: meta.contentType,
+            size: fs.statSync(meta.path).size, width: meta.width, height: meta.height,
+          };
+        }
+      } catch { /* stale cache */ }
+    }
+
+    const local = await ensureLocal(message, index, att);
+    const tmpBase = `${outPath}.tmp-${Date.now()}`;
+    const plans: Array<{ size: number; q: number }> = [];
+    for (const q of [6, 8, 10, 12, 16, 20, 24]) plans.push({ size: 480, q });
+    for (const q of [10, 16, 22]) plans.push({ size: 360, q });
+    plans.push({ size: 240, q: 14 });
+
+    try {
+      for (const plan of plans) {
+        const tmp = `${tmpBase}.jpg`;
+        const scale = `scale='min(${plan.size},iw)':'min(${plan.size},ih)':force_original_aspect_ratio=decrease`;
+        const args = ["-y", "-i", local.path, "-vf", scale, "-frames:v", "1", "-q:v", String(plan.q), "-f", "image2", tmp];
+        try {
+          await execFileAsync("ffmpeg", args, { timeout: 60_000, maxBuffer: 8 * 1024 * 1024 });
+          const bytes = fs.statSync(tmp).size;
+          if (bytes <= 100 * 1024) {
+            try { if (fs.existsSync(outPath)) fs.unlinkSync(outPath); } catch {}
+            fs.renameSync(tmp, outPath);
+            const dims = await probeImage(outPath, att);
+            const actual = fs.statSync(outPath).size;
+            fs.writeFileSync(metaPath, JSON.stringify({
+              path: outPath, contentType: "image/jpeg", width: dims.width, height: dims.height, size: actual,
+            }));
+            return { path: outPath, contentType: "image/jpeg", size: actual, width: dims.width, height: dims.height };
+          }
+        } finally {
+          try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+        }
+      }
+      throw appError("MEDIA_ERROR", "放大图不可用", "图片过大，手表无法解析");
+    } catch (e) {
+      if (e instanceof AppError) throw e;
+      log.warn("watch zoom image failed", e);
+      throw appError("MEDIA_ERROR", "放大图处理失败", "请稍后重试");
+    }
+  });
+}
+
+/**
+ * 判断附件是否为动图（GIF / APNG / 动态 WebP）。
+ * 与视频一样走逐帧播放通道，≤2.5MB 的动图均可逐帧还原动画。
+ */
+export function isAnimatedAtt(att: AttachmentMeta): boolean {
+  const ct = String(att.contentType || "").toLowerCase();
+  const name = String(att.filename || "").toLowerCase();
+  return ct === "image/gif" || ct === "image/apng" || /\.(gif|apng)$/.test(name) ||
+    (ct === "image/webp" && /\.(webp)$/.test(name));
+}
+
+/**
+ * 设置页「图片清晰度 120P-480P」：按目标长边重编码并缓存。
+ * 每档独立缓存 `.c{px}.jpg`，单张严格 ≤100KB（手表官方下载上限），
+ * 不放大原图，仅在目标档位内等比缩放。
+ */
+export async function processWatchClarity(
+  message: MessageRow,
+  index: number,
+  att: AttachmentMeta,
+  px: number,
+): Promise<WatchImage> {
+  const size = [120, 240, 360, 480].includes(px) ? px : 240;
+  return withInflight(`c:${message.id}:${index}:${size}`, async () => {
+    ensureDirs();
+    const base = watchBase(message.id, index);
+    const outPath = `${base}.c${size}.jpg`;
+    const metaPath = `${base}.c${size}.json`;
+    if (fs.existsSync(metaPath)) {
+      try {
+        const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as {
+          path: string; contentType: string; width: number; height: number; size: number;
+        };
+        if (meta.path && fs.existsSync(meta.path) && meta.size <= 100 * 1024) {
+          return {
+            path: meta.path, contentType: meta.contentType,
+            size: fs.statSync(meta.path).size, width: meta.width, height: meta.height,
+          };
+        }
+      } catch { /* stale cache */ }
+    }
+
+    const local = await ensureLocal(message, index, att);
+    const tmp = `${outPath}.tmp-${Date.now()}`;
+    const plans: Array<{ size: number; q: number }> = [];
+    for (const q of [6, 8, 10, 12, 16, 20, 24, 28]) plans.push({ size, q });
+    // 极端复杂图片在保证目标档位的前提下逐级降档，仍守住 100KB 硬限制。
+    for (const s of [Math.max(120, Math.round(size / 2)), 120]) {
+      if (s >= size) continue;
+      for (const q of [10, 16, 22]) plans.push({ size: s, q });
+    }
+
+    try {
+      for (const plan of plans) {
+        const expr = `scale='min(${plan.size},iw)':'min(${plan.size},ih)':force_original_aspect_ratio=decrease`;
+        const args = ["-y", "-i", local.path, "-vf", expr, "-frames:v", "1", "-q:v", String(plan.q), "-f", "image2", tmp];
+        try {
+          await execFileAsync("ffmpeg", args, { timeout: 60_000, maxBuffer: 8 * 1024 * 1024 });
+          const bytes = fs.statSync(tmp).size;
+          if (bytes <= 100 * 1024) {
+            try { if (fs.existsSync(outPath)) fs.unlinkSync(outPath); } catch {}
+            fs.renameSync(tmp, outPath);
+            const dims = await probeImage(outPath, att);
+            const actual = fs.statSync(outPath).size;
+            fs.writeFileSync(metaPath, JSON.stringify({
+              path: outPath, contentType: "image/jpeg", width: dims.width, height: dims.height, size: actual,
+            }));
+            return { path: outPath, contentType: "image/jpeg", size: actual, width: dims.width, height: dims.height };
+          }
+        } finally {
+          try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch {}
+        }
+      }
+      throw appError("MEDIA_ERROR", "图片处理失败", "图片过大，请调低清晰度");
+    } catch (e) {
+      if (e instanceof AppError) throw e;
+      log.warn("watch clarity image failed", e);
+      throw appError("MEDIA_ERROR", "图片处理失败", "请稍后重试");
+    }
+  });
 }

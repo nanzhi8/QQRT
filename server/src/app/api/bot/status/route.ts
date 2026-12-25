@@ -1,4 +1,4 @@
-import { ensureBoot, statusPayload } from "@/server/botManager";
+import { ensureBoot, statusPayload } from "@/server/platformManager";
 import { fail, ok, requireUser } from "@/server/httpUtil";
 
 export const runtime = "nodejs";

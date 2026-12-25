@@ -4,6 +4,8 @@ import { conversations, messages, type MessageRow } from "@/db/schema";
 import { markRead } from "./repo";
 import { bus } from "@/lib/bus";
 import { watchMediaKind } from "./watchMedia";
+import { dedupeAdjacentMentions } from "./mentionText";
+import { statusPayload } from "./platformManager";
 
 /**
  * 手表端数据视图：把服务端完整数据裁剪成 240x240 设备能高效消费的轻量 JSON，
@@ -15,12 +17,18 @@ export interface WatchAttachment {
   kind: "image" | "video" | "audio" | "text" | "file";
   contentType: string;
   filename?: string | null;
+  /** 文件字节数，手表端在文件气泡上显示「文件名 · 大小」。 */
+  size?: number | null;
   /** 图片/语音：处理后的相对 URL；视频：分段清单相对 URL。 */
   watchUrl: string | null;
   /** 图片原始宽高（手表端按此比例排版；拿不到时为 null，客户端退回 1:1） */
   width?: number | null;
   height?: number | null;
   asrText?: string | null;
+  /** 视频多帧缩略图相对 URL（等间距抽 4 帧拼成一张雪碧图，手表做视频封面预览）。 */
+  framesUrl?: string | null;
+  /** 视频逐帧序列清单相对 URL（整段抽帧，手表 Viewer 逐帧播放）。 */
+  seqUrl?: string | null;
 }
 
 export interface WatchMessage {
@@ -30,6 +38,10 @@ export interface WatchMessage {
   scope: string;
   direction: string;
   senderName: string | null;
+  /** 发送者 openid（群成员标识，用于取头像 / 打开资料页） */
+  senderOpenid: string | null;
+  /** 发送者头像绝对 URL（路由层按 contacts 批量补，拿不到为 null） */
+  senderAvatar?: string | null;
   msgType: string;
   text: string | null;
   status: string;
@@ -38,9 +50,14 @@ export interface WatchMessage {
   /** 被引用消息的本地 id（出站引用才有，用于手表端跳转） */
   replyId: string | null;
   replySender: string | null;
+  /** 文件引用时的文件名与消息类型，用于引用条和详情浮层 */
+  replyFilename?: string | null;
+  replyMsgType?: string | null;
   attachments: WatchAttachment[];
   /** 按钮消息的按钮定义（手表端渲染成可点的按钮条） */
   keyboardButtons?: Array<{ id: string; label: string; data: string }>;
+  /** 入站消息里的 @ 提及（手表端 @自己 红色、@别人 蓝色并可点开资料） */
+  atList?: Array<{ name: string; openid: string; isMe: boolean; raw: string }>;
 }
 
 export interface WatchConversation {
@@ -51,6 +68,45 @@ export interface WatchConversation {
   unread: number;
   lastPreview: string;
   lastMessageAt: number;
+  /** 未读事件红标（首页第二行文字前展示）：新文件 / 新公告 / 有人@我 / @全体成员 */
+  eventTags: string[];
+}
+
+/** 从一批入站消息中提取首页红标；顺序固定、同类去重。 */
+export function extractEventTags(
+  list: Array<{ msgType?: string | null; text?: string | null; attachments?: Array<{ contentType?: string; filename?: string | null }> | null }>,
+  botId = "",
+  botName = "",
+): string[] {
+  let file = false;
+  let announce = false;
+  let atMe = false;
+  let atAll = false;
+  const cleanBotName = botName.replace(/^@/, "").trim();
+  for (const m of list) {
+    const mt = String(m.msgType || "");
+    const text = String(m.text || "");
+    const atts = Array.isArray(m.attachments) ? m.attachments : [];
+    if (mt === "file" || atts.some((a) => a && String(a.contentType || "") === "file" && !/\.(jpe?g|png|gif|webp|mp4|mov)$/i.test(String(a.filename || "")))) {
+      file = true;
+    }
+    if (mt === "announce" || /^\s*[【\[]群公告[】\]]/.test(text)) announce = true;
+    if (/@全体成员|@everyone|<@everyone|<qqbot-at-everyone/i.test(text)) atAll = true;
+    if (botId && text.includes(botId)) {
+      const escId = botId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(`<@!?${escId}>|<qqbot-at-user\\s+id=["']${escId}["']`, "i").test(text)) atMe = true;
+    }
+    if (cleanBotName) {
+      const esc = cleanBotName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (new RegExp(`@${esc}(?![\\w\\u4e00-\\u9fa5])`, "i").test(text)) atMe = true;
+    }
+  }
+  const out: string[] = [];
+  if (file) out.push("[有新文件]");
+  if (announce) out.push("[有新公告]");
+  if (atMe) out.push("[有人@我]");
+  if (atAll) out.push("[@全体成员]");
+  return out;
 }
 
 function forwardTitle(raw: string | null): string | null {
@@ -78,16 +134,22 @@ export function watchMessageJson(message: MessageRow): WatchMessage {
       kind,
       contentType: att.contentType,
       filename: att.filename ?? null,
+      size: att.size ?? null,
       watchUrl: kind === "file" ? null : base,
       width: att.width ?? null,
       height: att.height ?? null,
       asrText: att.asrText ?? null,
+      framesUrl: kind === "video" ? `/api/watch/video-frames/${message.id}/${index}` : null,
+      seqUrl: kind === "video" ? `/api/watch/video-seq/${message.id}/${index}` : null,
     };
   });
 
-  const text = message.msgType === "forward" ? forwardTitle(message.text) : message.text;
+  // 兜底去重：历史库里可能已存了「@某人 @某人」的重复文本（人站时网关重复传），
+  // 输出给手表前再合并一次，避免改数据库（PGlite 强杀易损坏）。
+  const rawText = message.msgType === "forward" ? forwardTitle(message.text) : message.text;
+  const text = dedupeAdjacentMentions(rawText);
 
-  const reply = (message.reply as { preview?: string; senderName?: string | null; localId?: string } | null) ?? null;
+  const reply = (message.reply as { preview?: string; senderName?: string | null; localId?: string; filename?: string | null; msgType?: string | null } | null) ?? null;
 
   const kb = message.msgType === "keyboard"
     ? ((message.attachments as unknown as Array<Record<string, unknown>> | null) ?? []).find((a) => a && a.kind === "keyboard")
@@ -107,6 +169,7 @@ export function watchMessageJson(message: MessageRow): WatchMessage {
     scope: message.scope,
     direction: message.direction,
     senderName: message.senderName,
+    senderOpenid: message.senderId ?? null,
     msgType: message.msgType,
     text,
     status: message.status,
@@ -114,6 +177,8 @@ export function watchMessageJson(message: MessageRow): WatchMessage {
     replyPreview: reply?.preview ?? null,
     replyId: reply?.localId ?? null,
     replySender: reply?.senderName ?? null,
+    replyFilename: reply?.filename ?? null,
+    replyMsgType: reply?.msgType ?? null,
     attachments,
     keyboardButtons,
   };
@@ -126,15 +191,62 @@ export async function listWatchConversations(userId: string): Promise<WatchConve
     .where(eq(conversations.userId, userId))
     .orderBy(desc(conversations.lastMessageAt))
     .limit(100);
-  return rows.map((c) => ({
-    id: c.id,
-    scope: c.scope,
-    peerId: c.peerId,
-    title: c.remark || c.title || c.peerId,
-    unread: c.unread,
-    lastPreview: c.lastPreview,
-    lastMessageAt: c.lastMessageAt,
-  }));
+  const unreadTotal = rows.reduce((n, c) => n + (Number(c.unread) || 0), 0);
+  const byConv = new Map<string, Array<{ msgType: string; text: string | null; attachments: Array<{ contentType: string; filename?: string | null }> }>>();
+  if (unreadTotal > 0) {
+    const recent = await db
+      .select({
+        conversationId: messages.conversationId,
+        msgType: messages.msgType,
+        text: messages.text,
+        attachments: messages.attachments,
+      })
+      .from(messages)
+      .where(and(eq(messages.userId, userId), eq(messages.direction, "in")))
+      .orderBy(desc(messages.seq))
+      .limit(Math.min(800, Math.max(100, unreadTotal * 2)));
+    for (const r of recent) {
+      const arr = byConv.get(r.conversationId) || [];
+      arr.push({ msgType: r.msgType, text: r.text, attachments: r.attachments || [] });
+      byConv.set(r.conversationId, arr);
+    }
+  }
+  let botId = "";
+  let botName = "";
+  if (unreadTotal > 0) {
+    try {
+      const st = await statusPayload(userId);
+      botId = String(st?.bot?.id || "").trim();
+      botName = String(st?.bot?.username || "").trim();
+    } catch {
+      /* 降级：仅用 lastPreview 与 @全体成员 判定 */
+    }
+  }
+  return rows.map((c) => {
+    const unread = Number(c.unread) || 0;
+    let eventTags: string[] = [];
+    if (unread > 0) {
+      const msgs = (byConv.get(c.id) || []).slice(0, Math.min(unread, 30));
+      eventTags = extractEventTags(msgs, botId, botName);
+      if (!eventTags.length && c.lastPreview) {
+        eventTags = extractEventTags([{ msgType: "", text: c.lastPreview, attachments: [] }], botId, botName);
+        if (/^\s*\[文件\]/.test(c.lastPreview)) eventTags = extractEventTags([{ msgType: "file", text: c.lastPreview }], botId, botName).concat(eventTags);
+        if (/^\s*\[有新文件\]/.test(c.lastPreview)) eventTags.unshift("[有新文件]");
+        if (/^\s*\[群公告\]/.test(c.lastPreview)) eventTags = Array.from(new Set(["[有新公告]", ...eventTags]));
+      }
+      eventTags = Array.from(new Set(eventTags));
+    }
+    return {
+      id: c.id,
+      scope: c.scope,
+      peerId: c.peerId,
+      title: c.remark || c.title || c.peerId,
+      unread: c.unread,
+      lastPreview: c.lastPreview,
+      lastMessageAt: c.lastMessageAt,
+      eventTags,
+    };
+  });
 }
 
 /** 拉取某会话中 seq > afterSeq 的消息（升序），用于手表轮询实时刷新。

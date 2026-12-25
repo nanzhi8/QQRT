@@ -1,4 +1,4 @@
-import { sync } from "@/server/botManager";
+import { sync } from "@/server/platformManager";
 import { listWatchConversations } from "@/server/watch";
 import { fail, ok, requireUser } from "@/server/httpUtil";
 

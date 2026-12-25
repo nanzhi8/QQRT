@@ -1,4 +1,4 @@
-import { displayTitleForGroup, requireBot } from "@/server/botManager";
+import { displayTitleForGroup, requireBot } from "@/server/platformManager";
 import { fail, ok, requireUser } from "@/server/httpUtil";
 import {
   getContact,
@@ -23,8 +23,11 @@ export const dynamic = "force-dynamic";
 export async function POST(req: Request) {
   try {
     const user = await requireUser(req);
-    const body = (await req.json().catch(() => ({}))) as { conversationId?: string };
+    const body = (await req.json().catch(() => ({}))) as { conversationId?: string; force?: boolean };
     const only = String(body.conversationId || "");
+    // 群名刷新必须绕过本地 24h 缓存，否则群里改了名字手表永远看不到。
+    // 默认强制；仅当调用方显式传 force:false 时才走缓存。
+    const force = body.force !== false;
 
     let convs: ConversationRow[] = [];
     if (only) {
@@ -47,7 +50,7 @@ export async function POST(req: Request) {
       if (conv.remark) continue; // 有备注：不动
       let name = "";
       if (conv.scope === "group") {
-        const resolved = await displayTitleForGroup(user.id, bot, conv.peerId);
+        const resolved = await displayTitleForGroup(user.id, bot, conv.peerId, force);
         if (resolved && resolved !== "QQ 群聊") name = resolved;
       } else {
         const contact = await getContact(user.id, "user", conv.peerId);

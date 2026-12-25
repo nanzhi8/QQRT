@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { ApiError, api, errText, getAuthToken, linkOf, setAuthToken, type BotStatus } from "@/lib/api";
+import { ApiError, api, errText, getAuthToken, linkOf, setAuthToken, type BindingStatus, type BotStatus } from "@/lib/api";
 
 /**
  * 精简工作台：登录账号 + 绑定 QQ 机器人二要素（AppID / AppSecret）+ 常驻接收开关。
@@ -51,6 +51,13 @@ export default function Workspace() {
 
   const [status, setStatus] = useState<BotStatus | null>(null);
 
+  // 强制绑定状态
+  const [binding, setBinding] = useState<BindingStatus | null>(null);
+  const [bindGithub, setBindGithub] = useState("");
+  const [bindEmail, setBindEmail] = useState("");
+  const [bindBusy, setBindBusy] = useState(false);
+  const [bindMsg, setBindMsg] = useState("");
+
   // 认证表单
   const [authUser, setAuthUser] = useState("");
   const [authPass, setAuthPass] = useState("");
@@ -75,6 +82,7 @@ export default function Workspace() {
     clearUsername();
     setUsername("");
     setStatus(null);
+    setBinding(null);
   }, []);
 
   /** 仅 401/鉴权失败才算登录态失效；普通网络抖动不登出。 */
@@ -91,6 +99,8 @@ export default function Workspace() {
         try {
           const s = await api.status();
           setStatus(s);
+          const b = await api.binding().catch(() => null);
+          setBinding(b);
         } catch (e) {
           if (e instanceof ApiError && (e.detail.type === "AUTH_ERROR" || e.detail.code === 401)) {
             setAuthToken(null);
@@ -284,9 +294,28 @@ export default function Workspace() {
     await api.logout();
     setUsername("");
     setStatus(null);
+    setBinding(null);
     setAppId("");
     setAppSecret("");
   };
+
+  const doSaveBinding = async () => {
+    setBindBusy(true);
+    setBindMsg("");
+    try {
+      const b = await api.saveBinding(bindGithub.trim(), bindEmail.trim());
+      setBinding(b);
+      setBindMsg("绑定成功，感谢配合");
+    } catch (e) {
+      setBindMsg(errText(e));
+    } finally {
+      setBindBusy(false);
+    }
+  };
+
+  // 强制绑定未完成：算出提示文案
+  const bindRequired = !!binding && binding.required && !binding.bound;
+  const bindUrgent = bindRequired && (binding!.overdue || (binding!.daysLeft !== null && binding!.daysLeft <= 3));
 
   return (
     <div className="min-h-screen flex flex-col items-center justify-center px-4 py-8">
@@ -309,6 +338,53 @@ export default function Workspace() {
             退出
           </button>
         </div>
+
+        {/* 强制绑定：GitHub 账号或 QQ 邮箱二选一 */}
+        {binding && (
+          <div className={`rounded-2xl border p-4 shadow-sm mb-3 ${bindRequired ? (bindUrgent ? "bg-danger-soft border-danger" : "bg-accent-soft border-accent") : "bg-card border-line"}`}>
+            <div className="flex items-center justify-between mb-2">
+              <div className="text-sm font-semibold text-ink">账号绑定</div>
+              <span className={`text-xs font-semibold px-2.5 py-1 rounded-full ${binding.bound ? "bg-brand-soft text-brand" : "bg-line-soft text-ink-soft"}`}>
+                {binding.bound ? "已完成" : binding.overdue ? "已逾期" : `剩余 ${binding.daysLeft ?? "—"} 天`}
+              </span>
+            </div>
+            {binding.bound ? (
+              <div className="text-xs text-ink-soft space-y-1">
+                <div>状态：已绑定{binding.github ? ` GitHub @${binding.github}` : ""}{binding.qqEmail ? ` ${binding.qqEmail}` : ""}</div>
+                <div>可在下方更新绑定信息。</div>
+              </div>
+            ) : (
+              <div className="text-xs text-ink-soft mb-2">
+                {binding.overdue
+                  ? "绑定限期已过，手表登录与机器人连接已暂停，请立即绑定后恢复。"
+                  : `请在 ${binding.daysLeft ?? "—"} 天内绑定 GitHub 账号或 QQ 邮箱（二选一），否则将暂停服务。`}
+              </div>
+            )}
+            <div className="mt-2 space-y-2">
+              <input
+                value={bindGithub}
+                onChange={(e) => setBindGithub(e.target.value)}
+                placeholder="GitHub 用户名（如 octocat）"
+                className="w-full h-9 px-3 rounded-lg bg-panel border border-line text-ink text-sm focus:outline-none focus:ring-2 focus:ring-brand-bright"
+              />
+              <input
+                value={bindEmail}
+                onChange={(e) => setBindEmail(e.target.value)}
+                placeholder="QQ 邮箱（如 123456@qq.com）"
+                className="w-full h-9 px-3 rounded-lg bg-panel border border-line text-ink text-sm focus:outline-none focus:ring-2 focus:ring-brand-bright"
+              />
+              <button
+                type="button"
+                onClick={doSaveBinding}
+                disabled={bindBusy || (!bindGithub.trim() && !bindEmail.trim())}
+                className="w-full h-9 rounded-lg bg-brand text-white text-sm font-semibold disabled:opacity-50"
+              >
+                {bindBusy ? "保存中…" : "保存绑定"}
+              </button>
+              {bindMsg && <div className="text-xs text-ink-soft">{bindMsg}</div>}
+            </div>
+          </div>
+        )}
 
         {/* 机器人状态 */}
         <div className="bg-card rounded-2xl border border-line p-5 shadow-sm mb-3">

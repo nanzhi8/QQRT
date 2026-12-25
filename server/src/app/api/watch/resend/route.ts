@@ -1,4 +1,4 @@
-import { resendFailed } from "@/server/botManager";
+import { resendFailed } from "@/server/platformManager";
 import { fail, ok, requireUser } from "@/server/httpUtil";
 import { watchMessageJson } from "@/server/watch";
 import type { MessageRow } from "@/db/schema";

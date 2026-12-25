@@ -63,6 +63,8 @@ export default function AddUser() {
     id: string; username: string; createdAt: number;
     hasBot?: boolean; connected?: boolean; botName?: string | null;
     appId?: string | null; lastSyncAt?: number | null;
+    github?: string | null; qqEmail?: string | null; bindDeadline?: number | null;
+    externalBound?: boolean; daysLeft?: number | null; overdue?: boolean; required?: boolean;
   }>>([]);
   const [signupEnabled, setSignupEnabled] = useState(true);
   const [signupUser, setSignupUser] = useState("");
@@ -415,6 +417,15 @@ export default function AddUser() {
                             {u.hasBot
                               ? `已绑定 ${u.botName || u.appId || "机器人"} · ${u.connected ? "在线" : "离线"}`
                               : "未绑定机器人"}
+                          </div>
+                          <div className={u.externalBound ? "text-xs text-brand mt-0.5" : u.overdue ? "text-xs text-danger mt-0.5" : "text-xs text-ink-faint mt-0.5"}>
+                            {u.externalBound
+                              ? `已绑定外部账号${u.github ? ` GitHub @${u.github}` : ""}${u.qqEmail ? ` ${u.qqEmail}` : ""}`
+                              : u.overdue
+                                ? "外部账号绑定已逾期"
+                                : u.required
+                                  ? `外部账号未绑定 · 剩余 ${u.daysLeft ?? "—"} 天`
+                                  : "外部账号未绑定"}
                           </div>
                         </div>
                         <button

@@ -1,4 +1,4 @@
-import { decideJoinRequest } from "@/server/botManager";
+import { decideJoinRequest } from "@/server/platformManager";
 import { fail, ok, requireUser } from "@/server/httpUtil";
 
 export const runtime = "nodejs";

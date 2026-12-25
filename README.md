@@ -92,6 +92,6 @@ npx aiot release    # 签名发布包 → dist/*.rpk
 
 ## 许可
 
-MIT —— 见 [LICENSE](./LICENSE)。
+AGPL-3.0 —— 见 [LICENSE](./LICENSE)。（手表端与服务端源码均以 GNU Affero General Public License v3.0 发布；第三方表情素材仍为 CC-BY 4.0。）
 
 第三方素材：`watch/src/common/emoji/` 内的表情图来自 [emoji-datasource-twitter](https://github.com/jdecked/twemoji)（CC-BY 4.0）。

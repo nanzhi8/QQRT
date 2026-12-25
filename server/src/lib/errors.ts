@@ -12,6 +12,7 @@ export type ErrorCategory =
   | "PERMISSION_DENIED"
   | "INVALID_REQUEST"
   | "MEDIA_ERROR"
+  | "ASR_ERROR"
   | "GATEWAY_ERROR"
   | "UNKNOWN_ERROR";
 

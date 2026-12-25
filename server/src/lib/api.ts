@@ -23,6 +23,16 @@ export interface BotStatus {
   lastSyncAt: number | null;
 }
 
+export interface BindingStatus {
+  bound: boolean;
+  github: string;
+  qqEmail: string;
+  deadline: number | null;
+  daysLeft: number | null;
+  overdue: boolean;
+  required: boolean;
+}
+
 export interface ErrorDetail {
   source: string;
   code: number | string;
@@ -167,6 +177,21 @@ export const api = {
   async logout(): Promise<void> {
     await q("/api/auth/logout", { method: "POST" }).catch(() => {});
     setAuthToken(null);
+  },
+
+  // ── 强制绑定 ──
+  async binding(): Promise<BindingStatus> {
+    const body = await json<{ binding: BindingStatus }>(await q("/api/auth/binding", { cache: "no-store" }));
+    return body.binding;
+  },
+  async saveBinding(github: string, qqEmail: string): Promise<BindingStatus> {
+    const res = await q("/api/auth/binding", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ github, qqEmail }),
+    });
+    const body = await json<{ binding: BindingStatus }>(res);
+    return body.binding;
   },
 
   // ── 机器人 ──

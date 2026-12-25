@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { copyFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { sendMedia } from "@/server/botManager";
+import { sendMedia } from "@/server/platformManager";
 import { appError } from "@/lib/errors";
 import { config, ensureDirs } from "@/lib/config";
 import { fail, ok, readJson, requireUser } from "@/server/httpUtil";

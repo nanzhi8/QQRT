@@ -6,6 +6,7 @@ import { fail, ok, readJson, requireUser } from "@/server/httpUtil";
 import { listJoinRequests, parseConversationId } from "@/server/repo";
 import {
   getGroupInfo,
+  getGroupAnnouncements,
   getBotState,
   getJoinRequests,
   getMuteState,
@@ -166,6 +167,7 @@ export async function POST(req: Request) {
     let r: unknown;
     switch (action) {
       case "info": r = await getGroupInfo(user.id, g); break;
+      case "announces": r = await getGroupAnnouncements(user.id, g, String(b.cursor || ""), Number(b.limit) || 20); break;
       case "bot_state": r = await getBotState(user.id, g); break;
       case "join_requests": r = await getJoinRequests(user.id, g, String(b.cursor || ""), Number(b.limit) || 20); break;
       case "mute_state": r = await getMuteState(user.id, g); break;

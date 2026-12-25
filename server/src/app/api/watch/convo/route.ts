@@ -1,4 +1,4 @@
-import { renameConversation } from "@/server/botManager";
+import { renameConversation } from "@/server/platformManager";
 import { fail, ok, requireUser } from "@/server/httpUtil";
 import { removeInboundCache, removeOutboundMedia } from "@/server/media";
 import type { MessageRow } from "@/db/schema";

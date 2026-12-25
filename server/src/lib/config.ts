@@ -18,6 +18,8 @@ export const config = {
   watchDir: path.join(dataDir, "media", "watch"),
   /** 手表文本查看器临时目录（清洗后的纯中文/字母文本）。 */
   watchTextDir: path.join(dataDir, "media", "watch-text-tmp"),
+  /** 原生录音机上传的 WAV 目录：data/recordings/<userId>/*.wav。 */
+  recordingsDir: path.join(dataDir, "recordings"),
   /** 手表图片输出边长（px）。 */
   watchImageSize: 240,
   /** 手表视频单段最大时长（秒）。手表系统播放器不能播放超过 59 秒的视频。
@@ -44,6 +46,7 @@ export function ensureDirs(): void {
     config.gatewayDir,
     config.watchDir,
     config.watchTextDir,
+    config.recordingsDir,
   ]) {
     fs.mkdirSync(dir, { recursive: true });
   }

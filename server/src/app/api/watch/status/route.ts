@@ -1,4 +1,4 @@
-import { statusPayload } from "@/server/botManager";
+import { statusPayload } from "@/server/platformManager";
 import { fail, ok, requireUser } from "@/server/httpUtil";
 
 export const runtime = "nodejs";

@@ -1,5 +1,6 @@
 import { db } from "@/db";
 import { ensureSchema } from "@/db/bootstrap";
+import { asrStatus } from "@/server/asr";
 import { sql } from "drizzle-orm";
 import { execFileSync } from "node:child_process";
 
@@ -45,6 +46,7 @@ export async function GET() {
     return Response.json({
       ok: true,
       ffmpeg: hasFfmpeg(),
+      asr: asrStatus(),
       db: {
         users: Number(row.users ?? 0),
         conversations: Number(row.convs ?? 0),

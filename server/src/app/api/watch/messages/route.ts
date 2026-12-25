@@ -1,8 +1,112 @@
 import { fail, ok, requireUser } from "@/server/httpUtil";
 import { getMessagesByIds, parseConversationId } from "@/server/repo";
-import { sendText } from "@/server/botManager";
-import { listWatchMessages, markWatchRead, waitForWatchMessages } from "@/server/watch";
+import { sendText, statusPayload } from "@/server/platformManager";
+import { listWatchMessages, markWatchRead, waitForWatchMessages, type WatchMessage } from "@/server/watch";
 import { log } from "@/lib/logger";
+import { db } from "@/db";
+import { contacts } from "@/db/schema";
+import { and, eq, inArray } from "drizzle-orm";
+
+/**
+ * 群成员头像回填。
+ * QQ 群消息只带 member_openid，不带头像；头像在群成员接口返回后已缓存到 contacts。
+ * 这里按本轮消息的发送者一次性批量查库（最多 200 个 openid），回填 senderAvatar，
+ * 手表端拿到消息就能直接画头像，不必为每个发送者单独发请求。
+ */
+async function attachSenderAvatars(userId: string, list: WatchMessage[]): Promise<WatchMessage[]> {
+  const ids = [...new Set(list.map((m) => m.senderOpenid).filter((x): x is string => !!x))].slice(0, 200);
+  if (ids.length === 0) return list;
+  const rows = await db
+    .select({ openid: contacts.openid, kind: contacts.kind, avatar: contacts.avatar })
+    .from(contacts)
+    .where(and(eq(contacts.userId, userId), inArray(contacts.openid, ids)));
+  const map = new Map<string, string>();
+  for (const r of rows) {
+    if (!r.avatar) continue;
+    // 同一 openid 可能同时有 friend/member 两条记录，群里优先用 member
+    if (!map.has(r.openid) || r.kind === "member") map.set(r.openid, r.avatar);
+  }
+  return list.map((m) => ({
+    ...m,
+    senderAvatar: m.senderOpenid ? map.get(m.senderOpenid) ?? null : null,
+  }));
+}
+
+/**
+ * 消息 @ 提及结构化标注（含自己发的消息）。
+ *
+ * 上游入库时已把 `<@openid>` 还原成 `@昵称` 纯文本，端上无法可靠区分
+ * 「@自己（红字）」与「@别人（蓝字，点开资料）」。这里按机器人昵称与
+ * 本地联系人缓存补齐 atList，端上直接按片段着色，无需额外请求。
+ */
+const AT_RE = /(<@!?[0-9A-Za-z_:-]+>|<qqbot-at-user\s+id="[^"]+"\s*\/?>)|(@[^\s@<，。！？、；：,.!?:;【】（）()\[\]"'“”‘’~～]+)/gi;
+const AT_ALL_NAMES = new Set(["全体成员", "everyone", "all", "所有人"]);
+let botCache: { at: number; userId: string; id: string; name: string } | null = null;
+
+async function botIdentity(userId: string): Promise<{ id: string; name: string }> {
+  const now = Date.now();
+  if (botCache && botCache.userId === userId && now - botCache.at < 30_000) {
+    return { id: botCache.id, name: botCache.name };
+  }
+  let id = "";
+  let name = "";
+  try {
+    const st = await statusPayload(userId);
+    id = String(st?.bot?.id || "").trim();
+    name = String(st?.bot?.username || "").trim();
+  } catch {
+    /* 降级：仅靠 @全体成员 判定 */
+  }
+  botCache = { at: now, userId, id, name };
+  return { id, name };
+}
+
+async function attachMentions(userId: string, list: WatchMessage[]): Promise<WatchMessage[]> {
+  const inbound = list.filter((m) => m.text && m.text.includes("@"));
+  if (inbound.length === 0) return list;
+
+  const [bot, rows] = await Promise.all([
+    botIdentity(userId),
+    db
+      .select({ openid: contacts.openid, name: contacts.name, kind: contacts.kind })
+      .from(contacts)
+      .where(eq(contacts.userId, userId))
+      .limit(2000),
+  ]);
+  const nameToOpenid = new Map<string, string>();
+  const openidToName = new Map<string, string>();
+  for (const r of rows) {
+    if (!r.name || !r.openid) continue;
+    // 群成员目录优先于好友缓存（同名时群内 openid 更准确）
+    if (!nameToOpenid.has(r.name) || r.kind === "member") nameToOpenid.set(r.name, r.openid);
+    if (!openidToName.has(r.openid) || r.kind === "member") openidToName.set(r.openid, r.name);
+  }
+
+  return list.map((m) => {
+    if (!m.text || !m.text.includes("@")) return m;
+    const atList: Array<{ name: string; openid: string; isMe: boolean; raw: string }> = [];
+    AT_RE.lastIndex = 0;
+    let hit: RegExpExecArray | null;
+    while ((hit = AT_RE.exec(m.text)) !== null && atList.length < 12) {
+      const raw = hit[0];
+      if (hit[1]) {
+        // <@openid> / <@!openid> / <qqbot-at-user id="openid" />
+        const oidMatch = raw.match(/^<@!?([^>]+)>$/i) || raw.match(/id="([^"]+)"/i);
+        const oid = String(oidMatch?.[1] || "").trim();
+        const name = openidToName.get(oid) || "用户" + oid.slice(-6);
+        const isMe = (!!bot.id && oid.toLowerCase() === bot.id.toLowerCase()) ||
+          AT_ALL_NAMES.has(name.toLowerCase()) || (!!bot.name && name === bot.name);
+        atList.push({ name, openid: oid, isMe, raw });
+      } else {
+        const name = hit[2].slice(1).replace(/[!！?？。.,，;；:：]+$/, "");
+        if (!name || name.length > 24) continue;
+        const isMe = AT_ALL_NAMES.has(name.toLowerCase()) || (!!bot.name && name === bot.name);
+        atList.push({ name, openid: nameToOpenid.get(name) || "", isMe, raw: "@" + name });
+      }
+    }
+    return atList.length ? { ...m, atList } : m;
+  });
+}
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -88,7 +192,8 @@ export async function GET(req: Request) {
     const waitRes = wait && !sendParam
       ? await waitForWatchMessages(user.id, conversationId, after, limit, waitMs)
       : null;
-    const messages = waitRes ? waitRes.messages : await listWatchMessages(user.id, conversationId, after, limit);
+    const rawMessages = waitRes ? waitRes.messages : await listWatchMessages(user.id, conversationId, after, limit);
+    const messages = await attachMentions(user.id, await attachSenderAvatars(user.id, rawMessages));
     const touched = waitRes ? waitRes.touched : false;
     if (after === 0) {
       await markWatchRead(user.id, conversationId).catch(() => {});

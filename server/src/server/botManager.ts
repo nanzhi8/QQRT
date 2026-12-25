@@ -15,11 +15,13 @@ import {
   type UploadMediaResponse,
 } from "@tencent-connect/qqbot-nodejs";
 import { bus } from "@/lib/bus";
+import { callAI, getAiConfig, hasQuota, recordUsage, shouldReply } from "./ai";
 import { config, ensureDirs } from "@/lib/config";
 import { AppError, appError, classifyError, type QQErrorDetail } from "@/lib/errors";
 import { log } from "@/lib/logger";
 import { decryptSecret, encryptSecret, maskSecret } from "@/lib/secret";
 import { outPathFor } from "./media";
+import { dedupeAdjacentMentions } from "./mentionText";
 import {
   convId,
   delSetting,
@@ -205,6 +207,29 @@ export function requireBot(userId: string): QQBot {
     throw appError("GATEWAY_ERROR", "机器人尚未连接", "请先在设置中连接机器人");
   }
   return st.bot;
+}
+
+/**
+ * 向对方发送「正在输入中」状态提示。
+ *
+ * QQ 开放平台限制：input_notify（msg_type=6）仅对 C2C 私聊生效，
+ * 群聊/频道会被服务端拒绝，因此这里对非 c2c 直接跳过（不报错、不发送）。
+ * 底层调用 SDK 的 bot.sendTyping → 官方 REST `input_notify`。
+ *
+ * @returns 是否实际发送（群聊恒为 false）
+ */
+export async function sendTyping(userId: string, scope: Scope, peerId: string): Promise<boolean> {
+  if (scope !== "c2c" || !peerId) return false;
+  const st = getState(userId);
+  if (!st.bot || st.status !== "connected") return false;
+  try {
+    await st.bot.sendTyping({ scope: "c2c", targetId: peerId }, 60);
+    return true;
+  } catch (e) {
+    // typing 是纯提示能力，失败不影响消息收发，仅记录日志不抛出。
+    log.warn("sendTyping failed", { userId, peerId, error: e instanceof Error ? e.message : String(e) });
+    return false;
+  }
 }
 
 // ── 连接 / 断开 / 常驻开关 ────────────────────────────────────────────────
@@ -570,6 +595,9 @@ export async function bootAll(): Promise<void> {
     for (const userId of userIds) {
       const receive = await getSetting(userId, "receive");
       if (receive === "off") continue;
+      // bridge 模式（AstrBot 接管 QQ 连接）不启动本地 SDK，避免与 AstrBot 双连接冲突。
+      const platform = await getSetting(userId, "bot_platform");
+      if (platform === "bridge" || platform === "wecom") continue;
       void connect(userId).catch((e) => log.warn(`boot connect failed (user=${userId.slice(0, 8)})`, e));
     }
     if (userIds.length > 0) log.info(`boot: auto-connecting ${userIds.length} bot(s)`);
@@ -605,14 +633,15 @@ async function fetchBotInfo(userId: string, bot: QQBot): Promise<BotInfo | null>
 const NAME_TTL = 24 * 3600 * 1000;
 const NEG_TTL = 10 * 60 * 1000;
 
-async function resolveGroup(userId: string, bot: QQBot, groupOpenid: string): Promise<{ name: string; avatar: string | null } | null> {
+async function resolveGroup(userId: string, bot: QQBot, groupOpenid: string, force = false): Promise<{ name: string; avatar: string | null } | null> {
   const key = `g:${userId}:${groupOpenid}`;
   const m = mgr();
   const cached = await getContact(userId, "group", groupOpenid);
-  if (cached && cached.name && cached.extra?.negative !== true && Date.now() - cached.updatedAt < NAME_TTL) {
+  // force=true（用户手动刷新 / 进入群聊）时跳过缓存，直接从 QQ 拉取最新群名
+  if (!force && cached && cached.name && cached.extra?.negative !== true && Date.now() - cached.updatedAt < NAME_TTL) {
     return { name: cached.name, avatar: cached.avatar };
   }
-  if (cached && cached.extra?.negative === true && Date.now() - cached.updatedAt < NEG_TTL) return null;
+  if (!force && cached && cached.extra?.negative === true && Date.now() - cached.updatedAt < NEG_TTL) return null;
   if (m.inflightNames.has(key)) return null;
   m.inflightNames.add(key);
   try {
@@ -668,15 +697,20 @@ async function resolveMember(
   }
 }
 
-/** 群聊显示名：优先用户备注 → 群名缓存 → 平台接口。 */
-export async function displayTitleForGroup(userId: string, bot: QQBot | null, groupOpenid: string): Promise<string> {
-  const cached = await getContact(userId, "group", groupOpenid);
-  if (cached?.name) return cached.name;
+/** 群聊显示名：优先用户备注 → 群名缓存 → 平台接口。
+ *  force=true 时跳过缓存直接使用平台接口拉取最新群名（用于手表端主动刷新群名）。 */
+export async function displayTitleForGroup(userId: string, bot: QQBot | null, groupOpenid: string, force = false): Promise<string> {
+  if (!force) {
+    const cached = await getContact(userId, "group", groupOpenid);
+    if (cached?.name) return cached.name;
+  }
   if (bot) {
-    const resolved = await resolveGroup(userId, bot, groupOpenid);
+    const resolved = await resolveGroup(userId, bot, groupOpenid, force);
     if (resolved) return resolved.name;
   }
-  return "QQ 群聊";
+  // 强制刷新失败时退回缓存，避免出现空标题
+  const fallback = await getContact(userId, "group", groupOpenid);
+  return fallback?.name || "QQ 群聊";
 }
 
 // ── 入站消息 ──────────────────────────────────────────────────────────────
@@ -770,9 +804,172 @@ export function previewOf(msgType: string, text: string | null): string {
       } catch {
         return "[聊天记录]";
       }
+    case "announce":
+      return text || "[群公告]";
+    case "card":
+      return text || "[卡片消息]";
+    case "poke":
+      return text ? `[戳一戳] ${text}` : "[戳一戳]";
     default:
       return text || "";
   }
+}
+
+interface ArkCardInfo {
+  kind: "announce" | "card";
+  text: string;
+}
+
+/**
+ * 解析 QQ 结构化卡片消息（message_type=3 / ark_data）。
+ * 群公告、小程序、图文分享、位置、名片等都会以卡片形式推给机器人；
+ * 过去只读 content，卡片消息 content 往往为空，导致手表端只显示 [消息]，
+ * 群公告也因此“消失”。这里把 ark_data 里的标题/描述/来源提取成可读文本。
+ */
+function collectElementTexts(raw: unknown): string {
+  const r = raw as { msg_elements?: unknown[] } | null;
+  const els = Array.isArray(r?.msg_elements) ? r!.msg_elements : [];
+  const out: string[] = [];
+  const walk = (arr: unknown[], depth: number) => {
+    if (depth > 4) return;
+    for (const e of arr) {
+      if (!e || typeof e !== "object") continue;
+      const el = e as Record<string, unknown>;
+      const c = typeof el.content === "string" ? el.content.trim() : "";
+      if (c) out.push(c);
+      else if (el.ark_data) {
+        const ark = parseArkCard({ ark_data: el.ark_data });
+        if (ark) out.push(ark.text);
+      }
+      if (Array.isArray(el.msg_elements)) walk(el.msg_elements, depth + 1);
+    }
+  };
+  walk(els, 0);
+  return out.join("\n").trim();
+}
+
+export function parseArkCard(raw: unknown, fallbackContent?: string | null): ArkCardInfo | null {
+  const r = (raw || null) as Record<string, unknown> | null;
+  if (!r) return null;
+  let arkRaw: unknown = r.ark_data ?? r.arkData ?? r.ark ?? r.card ?? null;
+  if (typeof arkRaw === "string") {
+    try {
+      arkRaw = JSON.parse(arkRaw);
+    } catch {
+      arkRaw = null;
+    }
+  }
+  if (!arkRaw || typeof arkRaw !== "object") {
+    // 部分网关把卡片 JSON 直接塞进 content。
+    const fc = (fallbackContent || "").trim();
+    if (fc.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(fc) as Record<string, unknown>;
+        arkRaw = parsed.ark_data ?? parsed.ark ?? parsed.data ?? parsed;
+      } catch {
+        arkRaw = null;
+      }
+    } else {
+      arkRaw = null;
+    }
+  }
+  if (!arkRaw || typeof arkRaw !== "object") return null;
+  const ark = arkRaw as Record<string, unknown>;
+  const pick = (...vals: unknown[]): string => {
+    for (const v of vals) {
+      if (typeof v === "string" && v.trim()) return v.trim();
+      if (typeof v === "number" && Number.isFinite(v)) return String(v);
+    }
+    return "";
+  };
+
+  // fields 可能是对象、数组或 JSON 字符串。
+  let fieldsRaw: unknown = ark.fields ?? ark.fields_data ?? ark.fieldsData ?? ark.meta ?? {};
+  if (typeof fieldsRaw === "string") {
+    try {
+      fieldsRaw = JSON.parse(fieldsRaw);
+    } catch {
+      fieldsRaw = {};
+    }
+  }
+  const fields: Record<string, string> = {};
+  const absorb = (src: Record<string, unknown>) => {
+    for (const [k, v] of Object.entries(src)) {
+      const s = pick(v);
+      if (s && !(k in fields)) fields[k] = s;
+    }
+  };
+  if (Array.isArray(fieldsRaw)) {
+    for (const it of fieldsRaw) {
+      if (!it || typeof it !== "object") continue;
+      const item = it as Record<string, unknown>;
+      const k = pick(item.key, item.name, item.field, item.id, item.label);
+      const v = pick(item.value, item.val, item.content, item.text, item.desc);
+      if (k && v) fields[k] = v;
+    }
+  } else if (fieldsRaw && typeof fieldsRaw === "object") {
+    for (const [k, v] of Object.entries(fieldsRaw as Record<string, unknown>)) {
+      if (v && typeof v === "object" && !Array.isArray(v)) {
+        // ark meta 结构：meta.news = { title, desc, ... }
+        absorb(v as Record<string, unknown>);
+      } else {
+        const s = pick(v);
+        if (s) fields[k] = s;
+      }
+    }
+    // 顶层字段优先（如 { title, desc } 直接放在 fields）
+    for (const [k, v] of Object.entries(fieldsRaw as Record<string, unknown>)) {
+      if (typeof v === "string" && v.trim()) {
+        const lk = k.toLowerCase();
+        if (["title", "desc", "description", "tag", "source", "name"].includes(lk)) fields[k] = v.trim();
+      }
+    }
+  }
+  const field = (...names: string[]): string => {
+    for (const want of names) {
+      const lower = want.toLowerCase();
+      for (const [k, v] of Object.entries(fields)) {
+        if (k.toLowerCase() === lower && v) return v;
+      }
+    }
+    return "";
+  };
+
+  const arkType = pick(ark.ark_type, ark.arkType, ark.type, ark.template_id);
+  const arkName = pick(ark.ark_name, ark.arkName, ark.name);
+  const prompt = pick(ark.prompt, ark.desc, ark.description);
+  const title = field("title", "标题", "name") || pick(ark.title);
+  const desc = field("desc", "description", "描述", "summary", "content", "text") || pick(ark.description, ark.desc);
+  const tag = field("tag", "tags", "来源", "source");
+  const source = field("source", "来源", "app_name", "provider");
+
+  const isAnnounce = /公告|announce/i.test([arkType, arkName, title, tag, source, prompt].join(" "));
+
+  if (isAnnounce) {
+    const rawHead = title || (prompt && !/公告/.test(prompt) ? prompt : "");
+    const genericHead = /^\s*[\[【]?(?:群)?公告[\]】]?\s*$/.test(rawHead);
+    const head = genericHead ? "" : rawHead;
+    const body = desc && desc !== head ? desc : "";
+    const inner = head && body ? `${head}\n${body}` : (body || head || "群公告已更新");
+    return { kind: "announce", text: `[群公告] ${inner}`.trim() };
+  }
+
+  const parts: string[] = [];
+  if (title) parts.push(title);
+  if (desc && desc !== title) parts.push(desc);
+  if (!parts.length && arkName) parts.push(arkName);
+  if (!parts.length && prompt) parts.push(prompt);
+  if (!parts.length) {
+    const fallback = pick(fallbackContent);
+    if (fallback) parts.push(fallback);
+  }
+  if (!parts.length) {
+    // 卡片有结构但没有任何可读文字：至少给出类型标签，避免显示空白/乱码。
+    const label = tag || arkName || "卡片消息";
+    return { kind: "card", text: `[${label}]` };
+  }
+  const prefix = tag || source || arkName || "卡片";
+  return { kind: "card", text: `[${prefix}] ${parts.join("\n")}` };
 }
 
 function parseTs(ts: unknown): number {
@@ -821,7 +1018,12 @@ function quotedElementInfo(msg: QQBotInboundMessage): QuotedElementInfo | null {
 }
 
 function quotedPreview(info: QuotedElementInfo): string {
-  return info.text || previewOf(info.msgType, null);
+  const base = info.text || previewOf(info.msgType, null);
+  // 文件引用的预览必须带上文件名，否则引用条只显示「[文件]」无法辨认来源。
+  if (info.filename && (info.msgType === "file" || /^\[文件\]/.test(base))) {
+    return `[文件] ${info.filename}`;
+  }
+  return base;
 }
 
 /**
@@ -884,6 +1086,7 @@ function humanizeMentionText(
   out = out.replace(/<qqbot-at-everyone\s*\/?>/gi, "@全体成员");
   out = out.replace(/<@everyone>/gi, "@全体成员");
   out = out.replace(/<@!?([0-9A-Za-z_:-]+)>/g, (_m, id: string) => labelFor(id));
+  out = dedupeAdjacentMentions(out) ?? "";
   return out.trim() || null;
 }
 
@@ -980,7 +1183,8 @@ function parseForwardMessage(content: string): ForwardCardData | null {
  *  - 元素形如 { desc|text|content, author|sender|nickname, ... }
  * 只要拿到非空的条目数组就认为解析成功。
  */
-function parseForwardFromJson(text: string): ForwardCardData | null {
+function parseForwardFromJson(text: string, depth = 0): ForwardCardData | null {
+  if (depth > 3) return null;
   if (!text.startsWith("{") && !text.startsWith("[")) return null;
   let raw: unknown;
   try {
@@ -1018,13 +1222,14 @@ function parseForwardFromJson(text: string): ForwardCardData | null {
     item.msgType = pickString(e, ["msg_type", "msgType", "type"]) || undefined;
     item.text = pickString(e, ["desc", "text", "content", "message", "title", "value"]) || null;
 
+    // 附件来源 1：显式数组 attachments / files / media / images
     const atts = pickArray(e, ["attachments", "files", "media", "images"]);
     if (atts) {
       for (const a of atts) {
         if (!a || typeof a !== "object") continue;
         const ao = a as Record<string, unknown>;
-        const url = pickString(ao, ["url", "src", "file_url", "audio_url", "image_url"]) || null;
-        const type = pickString(ao, ["type", "kind", "file_type"]) || "";
+        const url = pickString(ao, ["url", "src", "file_url", "audio_url", "image_url", "video_url", "media_url"]) || null;
+        const type = pickString(ao, ["type", "kind", "file_type", "msg_type"]) || "";
         if (!url && !type) continue;
         item.attachments ??= [];
         item.attachments.push({
@@ -1035,8 +1240,85 @@ function parseForwardFromJson(text: string): ForwardCardData | null {
         });
       }
     }
+    // 附件来源 2：条目自身携带的图片/视频/文件 URL（QQ 网关常见字段）
+    const directUrl = pickString(e, ["image_url", "img_url", "video_url", "file_url", "media_url", "url", "src"]);
+    if (directUrl && /^https?:\/\//i.test(directUrl)) {
+      const kind = pickString(e, ["msg_type", "msgType", "type", "file_type"]) || "";
+      const inferred = /\.(gif|png|jpe?g|webp|bmp)(\?|$)/i.test(directUrl) ? "图片"
+        : /\.(mp4|mov|webm|mkv|avi)(\?|$)/i.test(directUrl) ? "视频" : "";
+      item.attachments ??= [];
+      item.attachments.push({
+        type: normalizeForwardAttachmentType(kind || inferred || "image"),
+        filename: pickString(e, ["filename", "file_name"]) || null,
+        size: pickString(e, ["size", "file_size"]) || null,
+        url: directUrl,
+      });
+    }
+    // 附件来源 3：msg_elements（QQ 开放平台结构化元素）
+    const elems = pickArray(e, ["msg_elements", "elements"]);
+    if (elems) {
+      for (const el of elems) {
+        if (!el || typeof el !== "object") continue;
+        const eo = el as Record<string, unknown>;
+        const inner = (eo.image_element || eo.video_element || eo.file_element || eo.audio_element || eo) as Record<string, unknown>;
+        const url = pickString(inner, ["url", "src", "http_url", "file_url"]) || null;
+        if (!url || !/^https?:\/\//i.test(url)) continue;
+        const t = eo.image_element ? "图片" : eo.video_element ? "视频" : eo.file_element ? "文件"
+          : eo.audio_element ? "语音" : pickString(eo, ["type", "msg_type"]) || "";
+        item.attachments ??= [];
+        item.attachments.push({
+          type: normalizeForwardAttachmentType(t),
+          filename: pickString(inner, ["filename", "file_name", "name"]) || null,
+          size: pickString(inner, ["size", "file_size"]) || null,
+          url,
+        });
+        if (eo.file_element) item.msgType = "file";
+        else if (eo.video_element) item.msgType = "video";
+        else if (eo.image_element) item.msgType = "image";
+      }
+    }
+    // 内嵌聊天记录：nested / forward / multi_msg / msg_list / messages
+    const nestedList = pickArray(e, ["nested", "forward", "multi_msg", "nested_messages", "messages", "msg_list"]);
+    if (nestedList) {
+      const sub: ForwardItemData[] = [];
+      for (const n of nestedList) {
+        if (!n || typeof n !== "object") continue;
+        const no = n as Record<string, unknown>;
+        const text = pickString(no, ["desc", "text", "content", "message", "title"]);
+        // content 为内嵌卡片 JSON 字符串时递归展开
+        if (text && (text.startsWith("{") || text.startsWith("["))) {
+          const subCard = parseForwardFromJson(text, 1);
+          if (subCard) { sub.push(...subCard.items); continue; }
+        }
+        sub.push({
+          sender: pickString(no, ["author", "sender", "nickname", "senderName", "name", "user_name"]) || null,
+          msgType: pickString(no, ["msg_type", "msgType", "type"]) || undefined,
+          text: text || null,
+          attachments: pickArray(no, ["attachments", "files", "media", "images"])
+            ? (pickArray(no, ["attachments", "files", "media", "images"]) as Record<string, unknown>[])
+                .map((a) => ({
+                  type: normalizeForwardAttachmentType(pickString(a, ["type", "kind", "file_type"]) || ""),
+                  filename: pickString(a, ["filename", "file_name", "name"]) || null,
+                  size: pickString(a, ["size", "file_size"]) || null,
+                  url: pickString(a, ["url", "src", "file_url", "image_url", "video_url"]) || null,
+                }))
+            : undefined,
+        });
+      }
+      if (sub.length) item.nested = sub;
+      if (item.msgType === "102" || Number(item.msgType) === 102) item.msgType = "forward";
+    }
+    // 正文本身是内嵌卡片 JSON
+    if (item.text && (item.text.startsWith("{") || item.text.startsWith("[")) && !item.attachments?.length) {
+      const subCard = parseForwardFromJson(item.text, depth + 1);
+      if (subCard) {
+        item.nested = subCard.items;
+        item.msgType = "forward";
+        item.text = null;
+      }
+    }
     // 至少要有点东西才收
-    if (item.text || item.sender || (item.attachments && item.attachments.length > 0)) items.push(item);
+    if (item.text || item.sender || (item.attachments && item.attachments.length > 0) || item.nested) items.push(item);
   }
 
   if (items.length === 0) return null;
@@ -1066,6 +1348,7 @@ function normalizeForwardAttachmentType(type: string): string {
   if (t.includes("image") || t.includes("pic") || t.includes("图")) return "图片";
   if (t.includes("video") || t.includes("视频")) return "视频";
   if (t.includes("audio") || t.includes("voice") || t.includes("语音") || t.includes("音频")) return "语音";
+  if (t.includes("file") || t.includes("文件") || t.includes("文档")) return "文件";
   if (t) return t;
   return "附件";
 }
@@ -1101,10 +1384,27 @@ async function handleInbound(userId: string, msg: QQBotInboundMessage): Promise<
   const createdAt = parseTs(msg.timestamp);
   const conversationId = convId(scope, peerId);
 
-  // 发送者名称：优先使用 SDK 归一化的 username，其次从 raw.author 兜底；
-  // 群成员立即写入 contacts，既修复乱码/openid，也能为成员抽屉提供缓存数据。
-  const rawAuthor = (msg.raw as { author?: { username?: string } } | null)?.author;
-  let senderName = msg.senderName?.trim() || rawAuthor?.username?.trim() || null;
+  // 发送者名称：优先使用群内昵称 member_nickname（2026-11-16 官方新增），
+  // 其次 SDK 归一化的 username，最后 raw.author.username 兜底。
+  // 头像同样直接来自消息事件 author.avatar（2026-11-16 起单聊/群聊均下发），
+  // 这样无需 11253 白名单的成员列表接口，也能拿到头像 → 手表聊天页可直接显示。
+  // 字段来自 raw（SDK 透明转发的原始事件），无需升级 SDK 即可用新字段。
+  const rawAuthor = (
+    msg.raw as {
+      author?: {
+        username?: string;
+        member_nickname?: string;
+        avatar?: string;
+      };
+    } | null
+  )?.author;
+  let senderName =
+    (scope === "group" ? rawAuthor?.member_nickname?.trim() : null) ||
+    msg.senderName?.trim() ||
+    rawAuthor?.username?.trim() ||
+    null;
+  // 头像 URL 只在本次事件里出现就顺手落缓存；COALESCE 语义保证不会覆盖已有头像。
+  const senderAvatar = rawAuthor?.avatar?.trim() || null;
   // 私聊事件经常不下发昵称。若该 openid 在群聊里已经出现过，复用群成员
   // 名称缓存，避免私聊标题/发送者继续显示成 openid。
   if (scope === "c2c" && !senderName && msg.senderId) {
@@ -1112,16 +1412,25 @@ async function handleInbound(userId: string, msg: QQBotInboundMessage): Promise<
     if (groupContact?.name) senderName = groupContact.name;
   }
   if (scope === "group" && msg.senderId) {
-    if (senderName) {
-      const member = await upsertContact(userId, "member", msg.senderId, { name: senderName });
+    if (senderName || senderAvatar) {
+      const member = await upsertContact(userId, "member", msg.senderId, {
+        name: senderName ?? undefined,
+        avatar: senderAvatar ?? undefined,
+      });
       bus.emit(userId, "contact", member);
-      // 同时缓存为私聊用户名称，之后该用户私聊机器人时可自动显示昵称。
-      await upsertContact(userId, "user", msg.senderId, { name: senderName }).catch(() => {});
+      // 同时缓存为私聊用户名称/头像，之后该用户私聊机器人时可自动显示昵称。
+      await upsertContact(userId, "user", msg.senderId, {
+        name: senderName ?? undefined,
+        avatar: senderAvatar ?? undefined,
+      }).catch(() => {});
     } else {
       void resolveMember(userId, bot, peerId, msg.senderId).catch(() => {});
     }
-  } else if (scope === "c2c" && senderName && msg.senderId) {
-    const user = await upsertContact(userId, "user", msg.senderId, { name: senderName });
+  } else if (scope === "c2c" && (senderName || senderAvatar) && msg.senderId) {
+    const user = await upsertContact(userId, "user", msg.senderId, {
+      name: senderName ?? undefined,
+      avatar: senderAvatar ?? undefined,
+    });
     bus.emit(userId, "contact", user);
   }
 
@@ -1129,11 +1438,34 @@ async function handleInbound(userId: string, msg: QQBotInboundMessage): Promise<
   let reply: ReplyRef | null = null;
   const quoted = quotedElementInfo(msg);
   if (quoted) {
-    reply = { preview: quotedPreview(quoted), senderName: quoted.senderName };
+    reply = {
+      preview: quotedPreview(quoted),
+      senderName: quoted.senderName,
+      filename: quoted.msgType === "file" ? quoted.filename ?? null : null,
+      msgType: quoted.msgType,
+    };
   }
 
   let text: string | null = null;
-  if (msg.msgType === 102) {
+  let preParsed = false;
+  if (Number(msg.msgType) === 104) {
+    // QQ 官方 message_type=104 戳一戳（nudge）消息：
+    // content 为戳一戳文案，nudge 结构给出发起者、接收者与动作文案。
+    const rawNudge = (msg.raw as {
+      nudge?: {
+        action?: string;
+        from?: { username?: string; id?: string; user_openid?: string; member_openid?: string };
+        to?: { username?: string; id?: string; user_openid?: string; member_openid?: string };
+      };
+    } | null)?.nudge;
+    const action = String(rawNudge?.action || "戳一戳").trim() || "戳一戳";
+    const fromName = String(rawNudge?.from?.username || senderName || "有人").trim();
+    const toName = String(rawNudge?.to?.username || "我").trim();
+    const content = (msg.content || "").trim();
+    msgType = "poke";
+    text = content || `${fromName} ${action} ${toName}`;
+    preParsed = true;
+  } else if (msg.msgType === 102) {
     const card = parseForwardMessage(msg.content || "");
     if (card) {
       msgType = "forward";
@@ -1149,9 +1481,33 @@ async function handleInbound(userId: string, msg: QQBotInboundMessage): Promise<
         unparsed: true,
       } satisfies ForwardCardData & { unparsed?: boolean });
     }
+    preParsed = true;
+  } else if (
+    Number(msg.msgType) === 3 ||
+    Number((msg.raw as { message_type?: unknown } | null)?.message_type) === 3
+  ) {
+    // 结构化卡片（message_type=3 / ark_data）：群公告、小程序、图文分享等。
+    // 这类消息 content 常为空，必须从 ark_data 提取可读内容，否则会显示成空白/[消息]。
+    const ark = parseArkCard(msg.raw, msg.content);
+    if (ark) {
+      msgType = ark.kind;
+      text = ark.text;
+    } else {
+      const plain = (msg.content || "").trim();
+      msgType = "card";
+      text = plain || "[卡片消息]";
+    }
+    preParsed = true;
+  } else if (Number(msg.msgType) === 101) {
+    // 并行消息：多段内容放在 msg_elements 里，content 可能为空。
+    const merged = collectElementTexts(msg.raw);
+    if (merged) {
+      text = parseFaceTagsInfo(humanizeMentionText(merged, msg.mentions)).display;
+      preParsed = true;
+    }
   }
 
-  if (msgType !== "forward") {
+  if (!preParsed) {
     const face = parseFaceTagsInfo(humanizeMentionText((msg.content || "").trim() || null, msg.mentions));
     text = face.display;
     // 没有图片/视频/文件附件，且正文全部由 QQ 自带表情组成时，用 sticker 类型
@@ -1268,6 +1624,53 @@ async function handleInbound(userId: string, msg: QQBotInboundMessage): Promise<
 
   bus.emit(userId, "message", { message, conversation: conv });
   log.debug(`inbound ${scope} msg from ${peerId} (${msgType})`);
+
+  // ── AstrBot AI 自动回复（可选）───────────────────────────────────────
+  // 不阻塞入站主流程：异步、失败静默。只有开启了 AI、会话范围命中、且是
+  // 可读文本（text/sticker）时才触发；图片/视频/文件等不喂给 AI。
+  // 完整链路：入站消息 → 用户自己的 AstrBot /api/v1/chat → AI 回复 → sendText 发回 QQ。
+  void (async () => {
+    try {
+      if (msgType !== "text" && msgType !== "sticker") return;
+      const prompt = (text || "").trim();
+      if (!prompt) return; // 纯图片等没有文字，跳过
+
+      const cfg = await getAiConfig(userId);
+      // 群聊 @机器人 判定：mentions 里出现机器人自身 id 即视为被 @。
+      const selfId = (st.botInfo?.id || "").toLowerCase();
+      const mentioned = (msg.mentions ?? []).some((m) => {
+        const id = (m?.member_openid || m?.user_openid || m?.id || "").toLowerCase();
+        return !!selfId && id === selfId;
+      });
+      if (!shouldReply(cfg, scope, mentioned)) return;
+      if (!(await hasQuota(cfg, userId))) {
+        log.debug("ai quota exhausted, skip", { userId: userId.slice(0, 8) });
+        return;
+      }
+
+      const result = await callAI(cfg, userId, prompt, conversationId);
+      await recordUsage({
+        userId,
+        conversationId,
+        scope,
+        ok: result.ok,
+        promptChars: prompt.length,
+        replyChars: result.text.length,
+        latencyMs: result.latencyMs,
+        error: result.error,
+        model: (cfg.provider === "openai" ? cfg.openaiModel : cfg.model) || undefined,
+      });
+      if (result.ok && result.text) {
+        await sendText(userId, scope, peerId, { text: result.text });
+        log.debug("ai reply sent", { userId: userId.slice(0, 8), chars: result.text.length });
+      } else {
+        log.warn("ai reply failed", { userId: userId.slice(0, 8), error: result.error });
+      }
+    } catch (e) {
+      // AI 是增强能力，任何异常都不能影响正常收发消息。
+      log.warn("ai auto-reply error", e);
+    }
+  })();
 }
 
 // ── 原始事件（好友、群生命周期、入群申请） ───────────────────────────────
@@ -1787,7 +2190,51 @@ export interface SendRichTextOptions {
   mentions?: Array<{ openid: string; name?: string | null }>;
 }
 
+/**
+ * 把本地图片上传到 QQ 素材库，返回 Markdown 可引用的 qqbot-media:// 链接。
+ * 流程：prepare（申请预签名）→ PUT（直传二进制）→ complete（拿引用）。
+ * 这是「多条图片 + 文字混排」的基础：Markdown(msg_type=2) 可内嵌多张 qqbot-media:// 图片。
+ */
+export async function uploadImageMaterial(
+  userId: string,
+  localPath: string,
+  fileName: string,
+  contentType: string,
+): Promise<string> {
+  const crypto = await import("node:crypto");
+  const fs = await import("node:fs/promises");
+  const bot = requireBot(userId);
+  const buf = await fs.readFile(localPath);
+  const md5 = crypto.createHash("md5").update(buf).digest("hex");
+  const sha1 = crypto.createHash("sha1").update(buf).digest("hex");
+  const safeName = fileName || `image.${contentType === "image/png" ? "png" : "jpg"}`;
+  const prepare = (await bot.api.post("/v2/media-images/prepare", {
+    file_name: safeName,
+    file_size: buf.length,
+    content_type: contentType,
+    md5,
+    sha1,
+  })) as { upload_id?: string; presigned_url?: string };
+  if (!prepare.upload_id || !prepare.presigned_url) {
+    throw appError("MEDIA_ERROR", "素材上传申请失败", "图片上传失败，请重试");
+  }
+  // 预签名 URL 直传：Content-Type 必须与 prepare 声明一致。
+  const putRes = await fetch(prepare.presigned_url, {
+    method: "PUT",
+    headers: { "Content-Type": contentType },
+    body: buf,
+  });
+  if (!putRes.ok) throw appError("MEDIA_ERROR", "素材直传失败", "图片上传失败，请重试");
+  const complete = (await bot.api.post("/v2/media-images/complete", {
+    upload_id: prepare.upload_id,
+    md5,
+  })) as { url?: string };
+  if (!complete.url) throw appError("MEDIA_ERROR", "素材完成失败", "图片上传失败，请重试");
+  return complete.url;
+}
+
 function contentTypeFromImageUrl(url: string): string {
+  if (/^qqbot-media:\/\//i.test(url)) return "image/png"; // 素材引用已由 QQ 转存，本地附件仅作占位
   const ext = (url.match(/\.(gif|webp|png|jpe?g)(\?|$)/i)?.[1] || "png").toLowerCase();
   return ext === "jpg" ? "image/jpeg" : `image/${ext}`;
 }
@@ -1826,8 +2273,9 @@ export async function sendRichText(userId: string, scope: Scope, peerId: string,
     .filter(Boolean);
   if (!trimmed && imageUrls.length === 0) throw appError("INVALID_REQUEST", "图文消息内容不能为空", "请输入文字或上传图片");
   for (const imageUrl of imageUrls) {
-    if (!/^https?:\/\//i.test(imageUrl)) {
-      throw appError("INVALID_REQUEST", "图片链接必须以 http(s):// 开头", "请上传图片或填写公网图片 URL");
+    // 图片链接支持公网 http(s) 或 QQ 素材引用 qqbot-media://
+    if (!/^https?:\/\//i.test(imageUrl) && !/^qqbot-media:\/\//i.test(imageUrl)) {
+      throw appError("INVALID_REQUEST", "图片链接格式不支持", "请上传图片或填写公网图片 URL");
     }
   }
 
@@ -1953,6 +2401,8 @@ export interface SendMediaOptions {
   size?: number;
   kind: "image" | "video" | "voice" | "file";
   replyTo?: string | null;
+  /** 图文混排：随媒体一起发送的文字说明（QQ 富媒体消息 msg_type=7 的 content 字段）。 */
+  caption?: string;
 }
 
 function fileTypeFor(kind: string): MediaFileType {
@@ -2151,6 +2601,7 @@ export async function sendMedia(userId: string, scope: Scope, peerId: string, op
       senderId: st.botInfo?.id ?? null,
       senderName: st.botInfo?.username ?? null,
       msgType: opts.kind,
+      text: opts.caption || null,
       attachments: [{ localId, contentType: opts.contentType, filename: opts.fileName, size: opts.size }],
       status: "sending",
       reply,
@@ -2202,6 +2653,8 @@ async function deliverMedia(
       target: { scope, targetId: peerId, msgId },
       msgType: MsgType.MEDIA,
       media: { file_info: upload.file_info },
+      // 单图图文混排：caption 作为富媒体消息 content 字段，与图片同一条发送。
+      ...(opts.caption ? { content: opts.caption } : {}),
       messageReference: quoteMessageId ? { message_id: quoteMessageId } : undefined,
     });
   };

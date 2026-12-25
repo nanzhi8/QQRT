@@ -16,6 +16,7 @@ import {
   ensureConversation,
   getConversation,
   insertMessage,
+  setConversationRemark,
   touchConversation,
 } from "./repo";
 import { requireBot } from "./botManager";
@@ -201,9 +202,48 @@ export async function handleExtraEvent(userId: string, eventType: string, data: 
   let tip: Tip | null = null;
 
   switch (eventType) {
-    case "FRIEND_DEL":
-      if (openid) tip = { scope: "c2c", peerId: openid, text: "对方已删除好友", key: `fd:${openid}:${ts}`, ts };
+    case "FRIEND_DEL": {
+      if (!openid) break;
+      tip = { scope: "c2c", peerId: openid, text: "对方已删除好友，无法再发送消息", key: `fd:${openid}:${ts}`, ts };
+      // 业务动作：给该好友会话打上「已删除好友」标记，前端据此停掉主动推送/提示不可发送。
+      // setConversationRemark 失败不影响提示落地，故吞掉异常。
+      try {
+        const id = convId("c2c", openid);
+        await setConversationRemark(userId, id, "已删除好友");
+        const conv = await getConversation(userId, id);
+        if (conv) bus.emit(userId, "conversation", conv);
+      } catch (e) {
+        log.warn(`FRIEND_DEL mark conversation failed`, e);
+      }
+      bus.emit(userId, "friend_del", { openid, ts });
       break;
+    }
+    case "GROUP_MEMBER_ROLE_CHANGE": {
+      // 官方事件：群成员被设为/取消管理员。data 常见字段：
+      // group_openid, member_openid, role(admin|member) / is_admin / op_member_openid
+      if (!group) break;
+      const who = member || str("user_openid") || "有成员";
+      const roleRaw = str("role") || str("new_role");
+      const isAdmin =
+        d.is_admin === true ||
+        /admin/i.test(roleRaw);
+      const text = `${who.slice(-6)} ${isAdmin ? "被设为管理员" : "被取消管理员"}`;
+      tip = {
+        scope: "group",
+        peerId: group,
+        text,
+        key: `gmrc:${group}:${who}:${isAdmin ? 1 : 0}:${ts}`,
+        ts,
+      };
+      bus.emit(userId, "group_member_role_change", {
+        group_openid: group,
+        member_openid: member || null,
+        isAdmin,
+        role: roleRaw || (isAdmin ? "admin" : "member"),
+        ts,
+      });
+      break;
+    }
     case "GROUP_MEMBER_ADD":
       if (group) tip = { scope: "group", peerId: group, text: "有新成员加入群聊", key: `gma:${group}:${member}:${ts}`, ts };
       break;
@@ -222,6 +262,45 @@ export async function handleExtraEvent(userId: string, eventType: string, data: 
     case "GROUP_MSG_RECEIVE":
       if (group) tip = { scope: "group", peerId: group, text: "群内开启了消息接收", key: `gmra:${group}:${ts}`, ts };
       break;
+    case "GROUP_BOT_PROACTIVE_MSG_CHANGE": {
+      const on = d.allow_proactive_msg === true;
+      if (group) tip = {
+        scope: "group", peerId: group,
+        text: on ? "群主让我可以在群里主动发消息" : "群主关掉了我主动发消息的能力",
+        key: `bpam:${group}:${ts}:${on}`, ts,
+      };
+      break;
+    }
+    case "GROUP_BOT_RECV_SCOPE_CHANGE": {
+      const scopeText: Record<string, string> = {
+        all: "所有消息", only_mention: "只有 @ 我", mention_and_context: "被 @ 和前后文",
+      };
+      const s = scopeText[str("recv_msg_setting")] || str("recv_msg_setting");
+      if (group) tip = {
+        scope: "group", peerId: group,
+        text: "我现在收：" + (s || "消息范围变了"),
+        key: `brsc:${group}:${ts}:${s}`, ts,
+      };
+      break;
+    }
+    case "GROUP_BOT_PERMISSION_CHANGE": {
+      const permText: Record<string, string> = {
+        remove_member: "移出成员", recall_others_message: "撤回别人消息", at_all_members: "@全体成员",
+      };
+      const changes = Array.isArray(d.changes) ? d.changes : [];
+      const parts: string[] = [];
+      for (let i = 0; i < changes.length; i++) {
+        const it = (changes[i] || {}) as Record<string, unknown>;
+        const name = permText[String(it.permission ?? "")] || String(it.permission ?? "某项权限");
+        parts.push(name + (it.enabled === true ? "（给了）" : "（收了）"));
+      }
+      if (group && parts.length) tip = {
+        scope: "group", peerId: group,
+        text: "群主改了我的权限：" + parts.join("、").slice(0, 40),
+        key: `bpc:${group}:${ts}:${parts.join(",")}`, ts,
+      };
+      break;
+    }
     case "SUBSCRIBE_MESSAGE_STATUS": {
       const results = Array.isArray(d.result) ? d.result : [];
       const allowed = results.some((r) => Number((r as Record<string, unknown>)?.op) === 1);

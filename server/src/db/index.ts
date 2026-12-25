@@ -11,6 +11,11 @@ import { drizzle } from "drizzle-orm/pglite";
  *
  * 数据目录：PGLITE_DIR，默认 ./pgdata。托管环境下重新发布会清空；
  * 想要持久化就把 PGLITE_DIR 指到持久盘，或改回外部 Postgres。
+ *
+ * 懒加载（重要）：PGlite 实例化会打开独占的数据目录并装载 WASM。若在模块顶层
+ * `new PGlite()`，Next.js 构建期 31 个 worker 同时加载各路由 bundle → 各开一个
+ * 实例抢同一目录 → 锁冲突 + OOM，构建被 Killed。因此这里用 Proxy delay 到
+ * 首次真正访问属性（运行时查询）时才实例化；构建期只 import 不访问 → 零初始化。
  */
 const dataDir = process.env.PGLITE_DIR || "./pgdata";
 
@@ -19,15 +24,45 @@ const globalForDb = globalThis as typeof globalThis & {
   __qqrtDb?: ReturnType<typeof drizzle>;
 };
 
-/**
- * 必须缓存到 globalThis：Next.js 会为不同路由 bundle 分别实例化模块，
- * 不缓存的话每个 bundle 都会打开一次同一个数据目录 —— PGlite 单进程独占，
- * 第二个实例会直接报锁冲突。
- */
-export const client = globalForDb.__qqrtPglite ?? new PGlite(dataDir);
-export const db = globalForDb.__qqrtDb ?? drizzle(client);
-
-if (!globalForDb.__qqrtPglite) {
-  globalForDb.__qqrtPglite = client;
-  globalForDb.__qqrtDb = db;
+function realClient(): PGlite {
+  if (!globalForDb.__qqrtPglite) {
+    globalForDb.__qqrtPglite = new PGlite(dataDir);
+  }
+  return globalForDb.__qqrtPglite;
 }
+
+function realDb(): ReturnType<typeof drizzle> {
+  if (!globalForDb.__qqrtDb) {
+    globalForDb.__qqrtDb = drizzle(realClient());
+  }
+  return globalForDb.__qqrtDb;
+}
+
+/**
+ * client / db 都是懒代理：第一次读属性（如 db.select / client.exec）才触发真实实例化。
+ * 用 function 代理以兼容可能被当作函数调用的场景；绑定 this 到真实对象。
+ */
+export const client: PGlite = new Proxy(function () {} as unknown as PGlite, {
+  get(_t, prop, receiver) {
+    const c = realClient();
+    const v = Reflect.get(c, prop, c);
+    return typeof v === "function" ? v.bind(c) : v;
+  },
+  apply(_t, _thisArg, args) {
+    return (realClient() as unknown as Function)(...args);
+  },
+});
+
+export const db: ReturnType<typeof drizzle> = new Proxy(
+  function () {} as unknown as ReturnType<typeof drizzle>,
+  {
+    get(_t, prop) {
+      const d = realDb();
+      const v = Reflect.get(d, prop, d);
+      return typeof v === "function" ? v.bind(d) : v;
+    },
+    apply(_t, _thisArg, args) {
+      return (realDb() as unknown as Function)(...args);
+    },
+  },
+);

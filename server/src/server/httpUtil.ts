@@ -213,6 +213,34 @@ export async function requireUser(req: Request): Promise<User> {
   return user;
 }
 
+/**
+ * 强制绑定守卫：逾期仍未绑定 GitHub 账号或 QQ 邮箱的账号，禁止使用业务功能。
+ * 需在服务端重新读取 users 的最新绑定字段（session 里的 user 是旧快照）。
+ * 仅用于「绑定接口之外的业务接口」，绑定接口自身只能调用 requireUser，否则会自锁。
+ */
+export async function requireBoundUser(req: Request): Promise<User> {
+  const user = await requireUser(req);
+  // 延迟 import，避免与 auth 形成循环依赖
+  const { isBindOverdue } = await import("@/lib/auth");
+  const { db } = await import("@/db");
+  const { users } = await import("@/db/schema");
+  const { eq } = await import("drizzle-orm");
+  const rows = await db
+    .select({ github: users.github, qqEmail: users.qqEmail, bindDeadline: users.bindDeadline })
+    .from(users)
+    .where(eq(users.id, user.id))
+    .limit(1);
+  const fresh = { ...user, ...(rows[0] || {}) } as User;
+  if (isBindOverdue(fresh)) {
+    throw appError(
+      "PERMISSION_DENIED",
+      "绑定限期已过，请先绑定 GitHub 账号或 QQ 邮箱",
+      "请在网页控制台完成绑定后重试",
+    );
+  }
+  return user;
+}
+
 export function ok<T extends object>(data: T, init?: ResponseInit): Response {
   return Response.json({ success: true, ...data }, init);
 }

@@ -1,4 +1,4 @@
-import { sendCommand } from "@/server/botManager";
+import { sendCommand } from "@/server/platformManager";
 import { fail, ok, requireUser } from "@/server/httpUtil";
 import { parseConversationId, type Scope } from "@/server/repo";
 import { watchMessageJson } from "@/server/watch";

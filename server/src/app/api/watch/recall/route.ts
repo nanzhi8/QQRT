@@ -1,4 +1,4 @@
-import { recallMessage } from "@/server/botManager";
+import { recallMessage } from "@/server/platformManager";
 import { recallGroupMessage } from "@/server/qqGroup";
 import { db } from "@/db";
 import { messages } from "@/db/schema";

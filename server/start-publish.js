@@ -43,6 +43,28 @@ process.env.PORT = port;
 process.env.NEXT_PUBLIC_BASE_PATH = process.env.NEXT_PUBLIC_BASE_PATH || "";
 
 const { spawn } = require("child_process");
+
+// ── 免费本地语音识别服务（faster-whisper，无需密钥） ──────────────────
+// 先拉起 Python ASR 服务（监听 127.0.0.1:8791），Node 的 /api/watch/asr 会转发过来。
+// 用项目内 .asrvenv + asr-models，完全自包含；失败不影响主服务启动（会退化为其它 ASR 后端）。
+try {
+  const py = path.join(__dirname, ".asrvenv", "bin", "python");
+  const svc = path.join(__dirname, "asr_service.py");
+  if (fs.existsSync(py) && fs.existsSync(svc)) {
+    const asrEnv = Object.assign({}, process.env, {
+      ASR_LOCAL_PORT: process.env.ASR_LOCAL_PORT || "8791",
+      HF_HOME: path.join(__dirname, "asr-models"),
+      HF_ENDPOINT: process.env.HF_ENDPOINT || "https://hf-mirror.com",
+      WHISPER_MODEL: process.env.WHISPER_MODEL || "base",
+    });
+    const asrChild = spawn(py, [svc], { cwd: __dirname, stdio: "ignore", env: asrEnv, detached: false });
+    asrChild.on("error", () => {});
+    console.log("[start] local ASR service spawned (pid=" + asrChild.pid + ")");
+  }
+} catch (e) {
+  console.log("[start] local ASR spawn skipped: " + e.message);
+}
+
 // 用当前进程的 node 可执行文件绝对路径启动 Next。
 // 不要写 "node"：双击 .cmd 时 cmd 的 PATH 里可能没有 node（Explorer 未刷新环境变量），
 // 会以 spawn node ENOENT 直接失败。

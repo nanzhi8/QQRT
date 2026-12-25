@@ -166,9 +166,32 @@ export async function registerUser(username: string, password: string): Promise<
   }
   const existing = await db.select({ id: users.id }).from(users).where(eq(users.username, name)).limit(1);
   if (existing.length > 0) throw new Error("该用户名已被注册");
-  const user: User = { id: newId(), username: name, passwordHash: hashPassword(password), createdAt: Date.now() };
+  // 新用户：注册后 3650 天内必须绑定 GitHub 账号或 QQ 邮箱。
+  const BIND_GRACE_MS = 3650 * 24 * 3600 * 1000;
+  const user: User = {
+    id: newId(),
+    username: name,
+    passwordHash: hashPassword(password),
+    createdAt: Date.now(),
+    github: null,
+    qqEmail: null,
+    bindDeadline: Date.now() + BIND_GRACE_MS,
+  };
   await db.insert(users).values(user);
   return user;
+}
+
+/** 账号是否已完成强制绑定（GitHub 账号或 QQ 邮箱二选一）。admin 与存量豁免账号视为已绑定。 */
+export function isBound(user: User): boolean {
+  if (user.username === "admin") return true;
+  return !!(user.github && user.github.trim()) || !!(user.qqEmail && user.qqEmail.trim());
+}
+
+/** 绑定是否已逾期。无截止时间的老账号不强制（避免锁死历史账号）。 */
+export function isBindOverdue(user: User, now = Date.now()): boolean {
+  if (isBound(user)) return false;
+  if (!user.bindDeadline) return false;
+  return now > user.bindDeadline;
 }
 
 export async function loginUser(username: string, password: string): Promise<User> {

@@ -1,4 +1,4 @@
-import { setReceive } from "@/server/botManager";
+import { setReceive } from "@/server/platformManager";
 import { assertSameOrigin, fail, ok, readJson, requireUser } from "@/server/httpUtil";
 
 export const runtime = "nodejs";
