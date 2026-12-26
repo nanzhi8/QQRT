@@ -1641,6 +1641,7 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                             if (/^\s*\[(群公告|有新公告)\]/.test(lp)) tags.push('[有新公告]');
                             if (/@全体成员|@everyone/i.test(lp)) tags.push('[@全体成员]');
                             else if (c.mention && /@/.test(lp)) tags.push('[有人@我]');
+                            if (c.replyToMe || /^\s*\[有人回复我\]/.test(lp)) tags.push('[有人回复我]');
                             return tags.join('');
                         }
                         function avatarUrlOf(c) {

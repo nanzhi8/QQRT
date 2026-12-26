@@ -1,41 +1,7 @@
-QQRT 4.14.51 服务端源码（与线上运行版本一致）
-============================================
 
-技术栈：Next.js 16.2.6 (App Router) + TypeScript + PGlite + Drizzle + @tencent-connect/qqbot-nodejs
-
-一、目录结构
-  src/app/api/watch/    看板/手表端全部接口（含 4.14.51 新增 forward-media）
-  src/server/           核心业务：botManager.ts、watch.ts、watchMedia.ts、forwardMedia.ts 等
-  src/db/               数据库 schema 与 PGlite 初始化
-  src/lib/              鉴权、配置、工具
-  package.json / package-lock.json
-  next.config.ts / tsconfig.json / postcss.config.mjs / eslint.config.mjs / drizzle.config.ts
-  start-publish.js / pg-embedded.mjs
-  .env.example          环境变量样例
-
-二、构建与启动（Node >= 20）
-  npm ci
-  cp .env.example .env   # 按实际填好 QQ 机器人凭证、端口等
-  npx tsc --noEmit
-  NEXT_TELEMETRY_DISABLED=1 npx next build --webpack
-  PORT=3100 npm start
-
-低内存环境建议：NODE_OPTIONS="--max-old-space-size=896" npx next build --webpack
-（不要用 Turbopack，低内存沙箱下子进程易 OOM；--webpack 已实测稳定）
-
-三、数据目录 pgdata/
-  PGlite 数据表保存在 pgdata/，首次启动自动创建。
-  备份时必须先优雅停止服务再 tar 打包，切勿在进程运行时直接拷贝。
-  本次 4.14.50 上线前备份：/workspace/server/pgdata_backup_before_41450_20261225_184541.tar.gz
-
-四、4.14.51 服务端新增/修改文件
-  src/server/forwardMedia.ts                     (新增：聊天记录媒体代理，SSRF 拦截/图片转码/视频逐帧)
-  src/app/api/watch/forward-media/route.ts        (新增：m=image|cover|seq|frame)
-  src/app/api/watch/forward/route.ts              (重写：结构化 blocks，MD/图片/视频/文件/内嵌记录)
-  src/app/api/watch/forward-send/route.ts         (增强：纯图片/视频/文件/内嵌记录可合并转发)
-  src/server/botManager.ts                        (增强：102 卡片附件与内嵌 JSON 递归解析)
-
-五、4.14.50 及更早新增接口（均包含在本包内）
-  /api/watch/bot-info, /api/watch/media?p=120|240|360|480,
-  /api/watch/video-seq, /api/watch/video-frame, /api/watch/poke,
-  /api/watch/bots, /api/watch/dm, /api/watch/zoom, /api/watch/forward
+## 4.14.52 新增/修改
+  src/db/schema.ts               ReplyRef 增 senderId / toMe
+  src/server/botManager.ts       入站引用写入被引用发送者与 toMe
+  src/server/watch.ts            WatchMessage.replyToMe、extractEventTags 输出 [有人回复我]
+  src/app/api/watch/messages/route.ts  历史消息 replyToMe 兜底
+  src/app/api/watch/send-batch/route.ts 支持 texts[] 按顺序逐条发送

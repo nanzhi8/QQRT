@@ -53,6 +53,8 @@ export interface WatchMessage {
   /** 文件引用时的文件名与消息类型，用于引用条和详情浮层 */
   replyFilename?: string | null;
   replyMsgType?: string | null;
+  /** 这条入站消息引用（回复）的是不是我发的消息 */
+  replyToMe?: boolean;
   attachments: WatchAttachment[];
   /** 按钮消息的按钮定义（手表端渲染成可点的按钮条） */
   keyboardButtons?: Array<{ id: string; label: string; data: string }>;
@@ -68,13 +70,21 @@ export interface WatchConversation {
   unread: number;
   lastPreview: string;
   lastMessageAt: number;
-  /** 未读事件红标（首页第二行文字前展示）：新文件 / 新公告 / 有人@我 / @全体成员 */
+  /** 未读事件红标（首页第二行文字前展示）：新文件 / 新公告 / 有人@我 / 有人回复我 / @全体成员 */
   eventTags: string[];
 }
 
 /** 从一批入站消息中提取首页红标；顺序固定、同类去重。 */
 export function extractEventTags(
-  list: Array<{ msgType?: string | null; text?: string | null; attachments?: Array<{ contentType?: string; filename?: string | null }> | null }>,
+  list: Array<{
+    msgType?: string | null;
+    text?: string | null;
+    attachments?: Array<{ contentType?: string; filename?: string | null }> | null;
+    /** 入站消息的引用信息（判断「有人回复我」） */
+    replyToMe?: boolean;
+    replySenderId?: string | null;
+    replySenderName?: string | null;
+  }>,
   botId = "",
   botName = "",
 ): string[] {
@@ -82,6 +92,7 @@ export function extractEventTags(
   let announce = false;
   let atMe = false;
   let atAll = false;
+  let replyToMe = false;
   const cleanBotName = botName.replace(/^@/, "").trim();
   for (const m of list) {
     const mt = String(m.msgType || "");
@@ -100,11 +111,20 @@ export function extractEventTags(
       const esc = cleanBotName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       if (new RegExp(`@${esc}(?![\\w\\u4e00-\\u9fa5])`, "i").test(text)) atMe = true;
     }
+    // 有人引用（回复）了我发的消息
+    if (m.replyToMe) {
+      replyToMe = true;
+    } else if (m.replySenderId || m.replySenderName) {
+      const byId = !!(botId && m.replySenderId && m.replySenderId === botId);
+      const byName = !!(cleanBotName && m.replySenderName && m.replySenderName.replace(/^@/, "").trim() === cleanBotName);
+      if (byId || byName) replyToMe = true;
+    }
   }
   const out: string[] = [];
   if (file) out.push("[有新文件]");
   if (announce) out.push("[有新公告]");
   if (atMe) out.push("[有人@我]");
+  if (replyToMe) out.push("[有人回复我]");
   if (atAll) out.push("[@全体成员]");
   return out;
 }
@@ -149,7 +169,15 @@ export function watchMessageJson(message: MessageRow): WatchMessage {
   const rawText = message.msgType === "forward" ? forwardTitle(message.text) : message.text;
   const text = dedupeAdjacentMentions(rawText);
 
-  const reply = (message.reply as { preview?: string; senderName?: string | null; localId?: string; filename?: string | null; msgType?: string | null } | null) ?? null;
+  const reply = (message.reply as {
+    preview?: string;
+    senderName?: string | null;
+    senderId?: string | null;
+    toMe?: boolean;
+    localId?: string;
+    filename?: string | null;
+    msgType?: string | null;
+  } | null) ?? null;
 
   const kb = message.msgType === "keyboard"
     ? ((message.attachments as unknown as Array<Record<string, unknown>> | null) ?? []).find((a) => a && a.kind === "keyboard")
@@ -179,6 +207,7 @@ export function watchMessageJson(message: MessageRow): WatchMessage {
     replySender: reply?.senderName ?? null,
     replyFilename: reply?.filename ?? null,
     replyMsgType: reply?.msgType ?? null,
+    replyToMe: reply?.toMe ?? false,
     attachments,
     keyboardButtons,
   };
@@ -192,7 +221,14 @@ export async function listWatchConversations(userId: string): Promise<WatchConve
     .orderBy(desc(conversations.lastMessageAt))
     .limit(100);
   const unreadTotal = rows.reduce((n, c) => n + (Number(c.unread) || 0), 0);
-  const byConv = new Map<string, Array<{ msgType: string; text: string | null; attachments: Array<{ contentType: string; filename?: string | null }> }>>();
+  const byConv = new Map<string, Array<{
+    msgType: string;
+    text: string | null;
+    attachments: Array<{ contentType: string; filename?: string | null }>;
+    replyToMe?: boolean;
+    replySenderId?: string | null;
+    replySenderName?: string | null;
+  }>>();
   if (unreadTotal > 0) {
     const recent = await db
       .select({
@@ -200,14 +236,23 @@ export async function listWatchConversations(userId: string): Promise<WatchConve
         msgType: messages.msgType,
         text: messages.text,
         attachments: messages.attachments,
+        reply: messages.reply,
       })
       .from(messages)
       .where(and(eq(messages.userId, userId), eq(messages.direction, "in")))
       .orderBy(desc(messages.seq))
       .limit(Math.min(800, Math.max(100, unreadTotal * 2)));
     for (const r of recent) {
+      const rp = (r.reply as { toMe?: boolean; senderId?: string | null; senderName?: string | null } | null) ?? {};
       const arr = byConv.get(r.conversationId) || [];
-      arr.push({ msgType: r.msgType, text: r.text, attachments: r.attachments || [] });
+      arr.push({
+        msgType: r.msgType,
+        text: r.text,
+        attachments: r.attachments || [],
+        replyToMe: rp.toMe,
+        replySenderId: rp.senderId,
+        replySenderName: rp.senderName,
+      });
       byConv.set(r.conversationId, arr);
     }
   }

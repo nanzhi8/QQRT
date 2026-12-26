@@ -62,16 +62,19 @@ async function botIdentity(userId: string): Promise<{ id: string; name: string }
 }
 
 async function attachMentions(userId: string, list: WatchMessage[]): Promise<WatchMessage[]> {
-  const inbound = list.filter((m) => m.text && m.text.includes("@"));
-  if (inbound.length === 0) return list;
+  const hasAt = list.some((m) => m.text && m.text.includes("@"));
+  const hasReply = list.some((m) => m.direction === "in" && m.replySender && !m.replyToMe);
+  if (!hasAt && !hasReply) return list;
 
   const [bot, rows] = await Promise.all([
     botIdentity(userId),
-    db
-      .select({ openid: contacts.openid, name: contacts.name, kind: contacts.kind })
-      .from(contacts)
-      .where(eq(contacts.userId, userId))
-      .limit(2000),
+    hasAt
+      ? db
+          .select({ openid: contacts.openid, name: contacts.name, kind: contacts.kind })
+          .from(contacts)
+          .where(eq(contacts.userId, userId))
+          .limit(2000)
+      : Promise.resolve([]),
   ]);
   const nameToOpenid = new Map<string, string>();
   const openidToName = new Map<string, string>();
@@ -82,7 +85,14 @@ async function attachMentions(userId: string, list: WatchMessage[]): Promise<Wat
     if (!openidToName.has(r.openid) || r.kind === "member") openidToName.set(r.openid, r.name);
   }
 
-  return list.map((m) => {
+  return list.map((orig) => {
+    // 历史消息没有 reply.toMe 字段时用被引用发送者名/id 兜底判定「有人回复我」
+    let replyToMe = !!orig.replyToMe;
+    if (!replyToMe && orig.direction === "in" && orig.replySender) {
+      const rs = String(orig.replySender).replace(/^@/, "").trim();
+      replyToMe = (!!bot.id && orig.replySender === bot.id) || (!!bot.name && rs === bot.name);
+    }
+    const m = replyToMe && !orig.replyToMe ? { ...orig, replyToMe: true } : orig;
     if (!m.text || !m.text.includes("@")) return m;
     const atList: Array<{ name: string; openid: string; isMe: boolean; raw: string }> = [];
     AT_RE.lastIndex = 0;

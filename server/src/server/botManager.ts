@@ -1438,9 +1438,16 @@ async function handleInbound(userId: string, msg: QQBotInboundMessage): Promise<
   let reply: ReplyRef | null = null;
   const quoted = quotedElementInfo(msg);
   if (quoted) {
+    const botId = st.botInfo?.id ?? "";
+    const botName = String(st.botInfo?.username ?? "").replace(/^@/, "").trim();
+    const senderId = quoted.senderId ?? null;
+    const toMe = !!(botId && senderId && senderId === botId) ||
+      !!(botName && quoted.senderName && quoted.senderName.replace(/^@/, "").trim() === botName);
     reply = {
       preview: quotedPreview(quoted),
       senderName: quoted.senderName,
+      senderId,
+      toMe,
       filename: quoted.msgType === "file" ? quoted.filename ?? null : null,
       msgType: quoted.msgType,
     };

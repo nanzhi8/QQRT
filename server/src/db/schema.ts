@@ -78,6 +78,10 @@ export interface ReplyRef {
   localId?: string;
   preview: string;
   senderName?: string | null;
+  /** 被引用消息发送者的 openid（入站引用判断「回复我」用）。 */
+  senderId?: string | null;
+  /** 被引用的是不是「我」（机器人自己）发的消息。 */
+  toMe?: boolean;
   /** 被引用文件的文件名（引用详情展示用）。 */
   filename?: string | null;
   /** 被引用消息类型（file / image / video 等）。 */

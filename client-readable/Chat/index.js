@@ -2749,6 +2749,13 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                 summaryText: '',
                                 summaryBusy: false,
                                 repeatCountText: '',
+                                copyOpen: false,
+                                copyTitle: '部分复制',
+                                copyPieces: [],
+                                copySelected: [],
+                                copyBuf: '',
+                                multiRepeatText: '',
+                                multiRepeatRound: 1,
                                 aiReplyOpen: false,
                                 aiReplyText: '',
                                 aiReplyBusy: false,
@@ -2758,10 +2765,18 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                 menuSenderName: '',
                                 phrases: [],
                                 phraseOpen: false,
+                                phraseUse: {},
+                                phraseRecent: [],
+                                phraseMulti: false,
+                                phraseSel: [],
+                                phraseEdit: '',
+                                drafts: {},
                                 favImgs: [],
                                 favOpen: false,
                                 favMulti: false,
                                 favSel: [],
+                                imgUse: {},
+                                imgRecent: [],
                                 multiMode: false,
                                 multiSel: [],
                                 shareOpen: false,
@@ -4750,7 +4765,8 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                 }
                                 const isNotice = 'announce' === mt || /\[群公告\]|【群公告】|群公告已更新/.test(s);
                                 const isAtMe = /@我/.test(s) || /@全体成员/.test(s);
-                                return { file: isFile, notice: isNotice, at: isAtMe };
+                                const isReply = !!msg.replyToMe;
+                                return { file: isFile, notice: isNotice, at: isAtMe, reply: isReply };
                             },
 
                             upsertMarker (dir, kind, targetId, label) {
@@ -4781,8 +4797,8 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                     const m = list[i] || {};
                                     if ('out' === m.direction) continue;
                                     const info = this.markerKind(m);
-                                    const names = { file: '文件', notice: '群公告', at: '@我' };
-                                    for (const k of ['file', 'notice', 'at']) {
+                                    const names = { file: '文件', notice: '群公告', at: '@我', reply: '[有人回复我]' };
+                                    for (const k of ['file', 'notice', 'at', 'reply']) {
                                         if (info[k] && !found[k]) {
                                             found[k] = {
                                                 targetId: String(m.id || ''),
@@ -4791,7 +4807,7 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                         }
                                     }
                                 }
-                                for (const k of ['file', 'notice', 'at']) {
+                                for (const k of ['file', 'notice', 'at', 'reply']) {
                                     if (found[k]) this.upsertMarker(dir, k, found[k].targetId, found[k].label);
                                 }
                             },
@@ -5012,7 +5028,10 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                 this.activeEmojiRows = this.emojiPages && this.emojiPages[0] || this.emojiRows;
                                 this.emojiPageLabel = '1/' + String((this.emojiPages || []).length || 1);
                                 this.loadPhrases();
+                                this.loadPhraseUse();
+                                this.loadDraft();
                                 this.loadFavs();
+                                this.loadImgUse();
                                 (0, _api.sget)('qq_clarity', (v)=>{
                                     const n = Number(v) || 240;
                                     this.clarityPx = [120, 240, 360, 480].indexOf(n) >= 0 ? n : 240;
@@ -5036,11 +5055,19 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                     if (void 0 !== __webpack_require__.g) __webpack_require__.g.__imeFor = '';
                                     if (r.confirmed) {
                                         if ('rename' === purpose) this.saveRemark(String(r.text || ''));
-                                        else if ('phrase' === purpose) this.addPhraseFromInput(String(r.text || ''));
+                                        else if ('phrase' === purpose || 'phrase_edit' === purpose) this.addPhraseFromInput(String(r.text || ''));
                                         else if ('share' === purpose) { this.shareText = String(r.text || ''); this.shareOpen = true; }
                                         else if ('repeatcount' === purpose) this.doRepeatBatch(String(r.text || ''));
+                                        else if ('multirepeat' === purpose) this.doMultiRepeatBatch(String(r.text || ''));
                                         else if ('aireplyctx' === purpose) this.doAiReply(String(r.text || ''));
-                                        else this.draft = String(r.text || '');
+                                        else {
+                                            this.draft = String(r.text || '');
+                                            this.saveDraft();
+                                        }
+                                    } else if (!purpose) {
+                                        // 输入法返回未完成，保留已输入内容作为草稿
+                                        this.draft = String(r.text || '');
+                                        this.saveDraft();
                                     }
                                 }
                                 if (!this.ready) return;
@@ -5052,6 +5079,7 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                             },
                             onHide () {
                                 this.active = false;
+                                this.saveDraft();
                                 this.stopPoll();
                             },
                             onDestroy () {
@@ -5583,6 +5611,7 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                     for (var di = 0; di < drop; di++) delete sigMap[out[di].id];
                                     out.splice(0, drop);
                                 }
+                                this.applyDupBadges(out);
                                 if (!changed) return false;
                                 this.messages = out;
                                 this.lastSeq = lastSeq;
@@ -5595,6 +5624,230 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                 }
                                 this.empty = 0 === out.length;
                                 return true;
+                            },
+                            /* ── 相同消息 +N 浮标（两人以上发相同消息，最后一条旁显示） ── */
+                            applyDupBadges (rows) {
+                                const list = this.messages || [];
+                                const n = Math.min(rows.length, list.length);
+                                for (let i = 0; i < n; i++) {
+                                    if (rows[i]) { rows[i].dupBadge = ''; rows[i].dupCount = 0; rows[i].dupFirstId = ''; }
+                                }
+                                let i = 0;
+                                while (i < n) {
+                                    const m0 = list[i] || {};
+                                    const key = String(m0.text || m0.repeatText || '').trim();
+                                    if (!key || key.length < 2 || 'system' === String(m0.msgType || '')) { i++; continue; }
+                                    let j = i + 1;
+                                    const senders = {};
+                                    senders[String(m0.senderOpenid || m0.senderName || (m0.out ? 'me' : 'other'))] = 1;
+                                    while (j < n) {
+                                        const mj = list[j] || {};
+                                        if (String(mj.text || mj.repeatText || '').trim() !== key) break;
+                                        senders[String(mj.senderOpenid || mj.senderName || (mj.out ? 'me' : 'other'))] = 1;
+                                        j++;
+                                    }
+                                    const distinct = Object.keys(senders).length;
+                                    if (distinct >= 2 && rows[j - 1]) {
+                                        rows[j - 1].dupBadge = '+' + (distinct - 1);
+                                        rows[j - 1].dupCount = distinct;
+                                        rows[j - 1].dupFirstId = String(m0.id || '');
+                                    }
+                                    i = j;
+                                }
+                            },
+                            tapDup (item) {
+                                if (!item) return;
+                                const n = Number(item.dupCount) || 2;
+                                (0, _api.toast)(n + ' 人发了相同消息');
+                                const fid = String(item.dupFirstId || '');
+                                if (!fid) return;
+                                const list = this.messages || [];
+                                for (let i = 0; i < list.length; i++) {
+                                    if (list[i] && String(list[i].id || '') === fid) {
+                                        this.hlId = fid;
+                                        this.scrollToIndex(i, 'smooth');
+                                        return;
+                                    }
+                                }
+                            },
+
+                            /* ── 复制 / 部分复制 ── */
+                            copyText (text, tip) {
+                                const raw = String(text || '').trim();
+                                if (!raw) return void (0, _api.toast)('没有可复制的文字');
+                                let wrote = false;
+                                try {
+                                    const clip = $app_require$1('@app-module/system.clipboard');
+                                    const c = clip && clip.default ? clip.default : clip;
+                                    if (c && c.set) {
+                                        c.set({ text: raw, success: function() { wrote = true; }, fail: function() {} });
+                                    }
+                                } catch (e) {}
+                                this.copyBuf = raw;
+                                (0, _api.sset)('qq_copy_buf', raw);
+                                this.draft = raw;
+                                (0, _api.toast)(tip || (wrote ? '已复制到剪贴板，可直接粘贴' : '已复制，可粘贴发送'));
+                            },
+                            splitCopyPieces (text) {
+                                const raw = String(text || '').trim();
+                                if (!raw) return [];
+                                const parts = [];
+                                const lines = raw.split(/\n+/);
+                                for (let i = 0; i < lines.length; i++) {
+                                    const line = lines[i].trim();
+                                    if (!line) continue;
+                                    let buf = '';
+                                    for (let ci = 0; ci < line.length; ci++) {
+                                        const ch = line.charAt(ci);
+                                        buf += ch;
+                                        if ('。！？!?；;，,、：:'.indexOf(ch) >= 0 || buf.length >= 30) {
+                                            const seg = buf.trim();
+                                            if (seg) parts.push(seg);
+                                            buf = '';
+                                        }
+                                    }
+                                    const tail = buf.trim();
+                                    if (tail) parts.push(tail);
+                                }
+                                // 只有一段时再按 12 字细分，确保能「部分」选择
+                                if (parts.length <= 1 && raw.length > 12) {
+                                    parts.length = 0;
+                                    for (let pos = 0; pos < raw.length; pos += 12) parts.push(raw.slice(pos, pos + 12));
+                                }
+                                return parts.slice(0, 30);
+                            },
+                            openPartialCopy (text, title) {
+                                const parts = this.splitCopyPieces(text);
+                                if (!parts.length) return void (0, _api.toast)('没有可复制的文字');
+                                this.copyTitle = title || '部分复制';
+                                this.copyPieces = parts.map(function(t, i) { return { i: i, text: t }; });
+                                this.copySelected = [];
+                                this.copyOpen = true;
+                            },
+                            toggleCopyPiece (i) {
+                                const arr = (this.copySelected || []).slice();
+                                const k = arr.indexOf(i);
+                                if (k >= 0) arr.splice(k, 1); else arr.push(i);
+                                this.copySelected = arr;
+                            },
+                            commitPartialCopy () {
+                                const sel = this.copySelected || [];
+                                const parts = this.copyPieces || [];
+                                const out = [];
+                                for (let i = 0; i < parts.length; i++) if (sel.indexOf(parts[i].i) >= 0) out.push(parts[i].text);
+                                this.copyOpen = false;
+                                if (!out.length) return void (0, _api.toast)('请先点选要复制的片段');
+                                this.copyText(out.join(''), '已复制 ' + out.length + ' 段');
+                            },
+                            closePartialCopy () { this.copyOpen = false; },
+                            doCopyOne () {
+                                const m = this.menuData;
+                                this.closeMenu();
+                                if (!m) return;
+                                this.copyText(String(m.repeatText || m.body || ''));
+                            },
+                            doPartialCopyOne () {
+                                const m = this.menuData;
+                                this.closeMenu();
+                                if (!m) return;
+                                this.openPartialCopy(String(m.repeatText || m.body || ''), '部分复制');
+                            },
+                            multiSelectedTexts () {
+                                const ids = this.multiSel || [];
+                                const list = this.messages || [];
+                                const out = [];
+                                for (let i = 0; i < list.length; i++) {
+                                    const m = list[i];
+                                    if (!m || ids.indexOf(String(m.id || '')) < 0) continue;
+                                    const t = String(m.repeatText || m.body || '').trim();
+                                    if (t) out.push(t);
+                                }
+                                return out;
+                            },
+                            doMultiCopy () {
+                                const texts = this.multiSelectedTexts();
+                                if (!texts.length) return void (0, _api.toast)('所选消息没有文字');
+                                this.cancelMulti();
+                                this.copyText(texts.join('\n'), '已复制 ' + texts.length + ' 条');
+                            },
+                            doMultiPartialCopy () {
+                                const texts = this.multiSelectedTexts();
+                                if (!texts.length) return void (0, _api.toast)('所选消息没有文字');
+                                this.cancelMulti();
+                                this.openPartialCopy(texts.join('\n'), '部分复制（' + texts.length + ' 条）');
+                            },
+                            doMultiTranslate () {
+                                const texts = this.multiSelectedTexts();
+                                if (!texts.length) return void (0, _api.toast)('所选消息没有文字');
+                                const raw = texts.join('\n').slice(0, 1200);
+                                this.cancelMulti();
+                                this.transText = raw;
+                                this.transResult = '翻译中…';
+                                this.transBusy = true;
+                                this.transOpen = true;
+                                const self = this;
+                                (0, _api.post)('/api/watch/translate', { text: raw, tt: 0 }, (err, obj)=>{
+                                    self.transBusy = false;
+                                    if (err) { self.transResult = err.msg || '翻译失败'; return; }
+                                    self.transResult = String((obj && obj.text) || '翻译失败');
+                                });
+                            },
+                            doMultiRepeat () {
+                                const texts = this.multiSelectedTexts();
+                                if (!texts.length) return void (0, _api.toast)('所选消息没有文字');
+                                if (this.sending) return;
+                                this.cancelMulti();
+                                this.sending = true;
+                                const self = this;
+                                (0, _api.post)('/api/watch/send-batch', {
+                                    conversationId: this.cid,
+                                    texts: texts,
+                                    tt: 0
+                                }, (err)=>{
+                                    self.sending = false;
+                                    if (err) return void (0, _api.toast)(err.msg || '复读失败');
+                                    (0, _api.toast)('已复读 ' + texts.length + ' 条');
+                                    self.followBottom = true;
+                                    self.quickRefresh();
+                                    self.scrollBottom();
+                                });
+                            },
+                            doMultiRepeatBatchInput () {
+                                const texts = this.multiSelectedTexts();
+                                if (!texts.length) return void (0, _api.toast)('所选消息没有文字');
+                                this.cancelMulti();
+                                this.multiRepeatText = texts.join('\n').slice(0, 1200);
+                                if (void 0 !== __webpack_require__.g) {
+                                    __webpack_require__.g.__imeText = '3';
+                                    __webpack_require__.g.__imeLabel = '连发轮数(1-10)';
+                                    __webpack_require__.g.__imeFor = 'multirepeat';
+                                    __webpack_require__.g.__imeResult = null;
+                                }
+                                (0, _api.go)('Ime');
+                            },
+                            doMultiRepeatBatch (roundText) {
+                                const text = String(this.multiRepeatText || '').trim();
+                                if (!text || this.sending) return;
+                                let n = parseInt(String(roundText || ''), 10);
+                                if (!isFinite(n) || n <= 0) n = 1;
+                                if (n > 10) n = 10;
+                                const texts = [];
+                                for (let i = 0; i < n; i++) texts.push(text);
+                                if (texts.length > 30) texts.length = 30;
+                                this.sending = true;
+                                const self = this;
+                                (0, _api.post)('/api/watch/send-batch', {
+                                    conversationId: this.cid,
+                                    texts: texts,
+                                    tt: 0
+                                }, (err)=>{
+                                    self.sending = false;
+                                    if (err) return void (0, _api.toast)(err.msg || '连发失败');
+                                    (0, _api.toast)('已连续发送 ' + texts.length + ' 条');
+                                    self.followBottom = true;
+                                    self.quickRefresh();
+                                    self.scrollBottom();
+                                });
                             },
                             tagOf (m) {
                                 let tag = (0, _api.msgTag)(m);
@@ -5769,6 +6022,7 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                 });
                             },
                             openKeyboard () {
+                                this.saveDraft();
                                 this.emojiOpen = false;
                                 if (void 0 !== __webpack_require__.g) {
                                     __webpack_require__.g.__imeText = this.draft || '';
@@ -5817,6 +6071,7 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                 if (!code) return;
                                 if (this.draft.length > 160) return void (0, _api.toast)('太长了');
                                 this.draft = this.draft + code;
+                                this.saveDraft();
                             },
                             tapButton (item, b) {
                                 if (!b) return;
@@ -5868,6 +6123,7 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                         return;
                                     }
                                     this.draft = '';
+                                    this.saveDraft();
                                     this.clearReply();
                                     this.atOpenid = '';
                                     this.atName = '';
@@ -6238,43 +6494,104 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                             },
                             closeSummary () { this.summaryOpen = false; },
 
-                            /* ── 快捷语 ── */
-                            loadPhrases () {
+                            /* ── 快捷语（最近使用 / 修改 / 多选发送 / 删除） ── */
+                            loadPhrases() {
                                 const self = this;
-                                (0, _api.sget)('qq_phrases', (raw)=>{
+                                (0, _api.sget)('qq_phrases', (raw) => {
                                     try {
                                         const arr = JSON.parse(String(raw || '[]'));
                                         self.phrases = Array.isArray(arr) ? arr.slice(0, 30).map(String) : [];
-                                    } catch (e) { self.phrases = []; }
+                                    } catch (e) {
+                                        self.phrases = [];
+                                    }
+                                    self.refreshPhraseRecent();
                                 });
                             },
-                            savePhrases (arr) {
+                            savePhrases(arr) {
                                 this.phrases = arr.slice(0, 30);
-                                (0, _api.sset)('qq_phrases', JSON.stringify(this.phrases), ()=>{});
+                                (0, _api.sset)('qq_phrases', JSON.stringify(this.phrases), () => {});
+                                this.refreshPhraseRecent();
                             },
-                            togglePhrase () {
+                            loadPhraseUse() {
+                                const self = this;
+                                (0, _api.sget)('qq_phrase_use', (raw) => {
+                                    try {
+                                        const o = JSON.parse(String(raw || '{}'));
+                                        self.phraseUse = o && typeof o === 'object' && !Array.isArray(o) ? o : {};
+                                    } catch (e) {
+                                        self.phraseUse = {};
+                                    }
+                                    self.refreshPhraseRecent();
+                                });
+                            },
+                            savePhraseUse() {
+                                const keys = Object.keys(this.phraseUse);
+                                if (keys.length > 60) {
+                                    keys.sort((a, b) => ((this.phraseUse[b] || {}).at || 0) - ((this.phraseUse[a] || {}).at || 0));
+                                    const kept = {};
+                                    for (const k of keys.slice(0, 60)) kept[k] = this.phraseUse[k];
+                                    this.phraseUse = kept;
+                                }
+                                (0, _api.sset)('qq_phrase_use', JSON.stringify(this.phraseUse), () => {});
+                            },
+                            refreshPhraseRecent() {
+                                const use = this.phraseUse || {};
+                                const arr = Object.keys(use).filter(t => use[t] && use[t].at && this.phrases.indexOf(t) >= 0);
+                                arr.sort((a, b) => (use[b].at || 0) - (use[a].at || 0));
+                                this.phraseRecent = arr.slice(0, 5);
+                            },
+                            markPhraseUse(t) {
+                                const text = String(t || '');
+                                if (!text) return;
+                                const cur = this.phraseUse[text] || { n: 0, at: 0 };
+                                this.phraseUse[text] = { n: (cur.n || 0) + 1, at: Date.now() };
+                                this.savePhraseUse();
+                                this.refreshPhraseRecent();
+                            },
+                            togglePhrase() {
                                 this.emojiOpen = false;
                                 this.phraseOpen = !this.phraseOpen;
                                 this.favOpen = false;
+                                if (!this.phraseOpen) {
+                                    this.phraseMulti = false;
+                                    this.phraseSel = [];
+                                    this.phraseEdit = '';
+                                }
                             },
-                            closePhrase () { this.phraseOpen = false; },
-                            tapPhrase (text) {
+                            closePhrase() {
+                                this.phraseOpen = false;
+                                this.phraseMulti = false;
+                                this.phraseSel = [];
+                                this.phraseEdit = '';
+                            },
+                            tapPhrase(text) {
+                                if (this.phraseMulti) return void this.togglePhraseSel(text);
                                 this.draft = String(this.draft || '') + String(text || '');
+                                this.saveDraft();
+                                this.markPhraseUse(text);
                                 this.phraseOpen = false;
                                 this.openKeyboard();
                             },
-                            addPhraseFromInput (text) {
+                            addPhraseFromInput(text) {
                                 const cur = String(text || '').trim();
                                 if (!cur) return;
                                 const arr = this.phrases.slice();
-                                if (arr.indexOf(cur) < 0) arr.push(cur);
+                                if (this.phraseEdit) {
+                                    const idx = arr.indexOf(this.phraseEdit);
+                                    if (idx >= 0) arr[idx] = cur;
+                                    else arr.push(cur);
+                                    this.phraseEdit = '';
+                                    (0, _api.toast)('已修改快捷语');
+                                } else {
+                                    if (arr.indexOf(cur) < 0) arr.push(cur);
+                                    (0, _api.toast)('已保存快捷语');
+                                }
                                 this.savePhrases(arr);
-                                (0, _api.toast)('已保存快捷语');
                             },
-                            addPhrase () {
-                                // 把当前草稿存成快捷语；草稿为空则跳输入法页输入
-                                const cur = String(this.draft || '').trim();
-                                if (!cur) {
+                            addPhrase() {
+                                const e = String(this.draft || '').trim();
+                                const editing = this.phraseEdit;
+                                if (!e && !editing) {
                                     if (void 0 !== __webpack_require__.g) {
                                         __webpack_require__.g.__imeText = '';
                                         __webpack_require__.g.__imeLabel = '新快捷语';
@@ -6284,18 +6601,153 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                     (0, _api.go)('Ime');
                                     return;
                                 }
-                                const arr = this.phrases.slice();
-                                if (arr.indexOf(cur) < 0) arr.push(cur);
-                                this.savePhrases(arr);
-                                (0, _api.toast)('已保存快捷语');
+                                const i = this.phrases.slice();
+                                if (editing) {
+                                    const idx = i.indexOf(editing);
+                                    if (idx >= 0) i[idx] = e || editing;
+                                    this.phraseEdit = '';
+                                    (0, _api.toast)('已修改快捷语');
+                                } else {
+                                    if (i.indexOf(e) < 0) i.push(e);
+                                    (0, _api.toast)('已保存快捷语');
+                                }
+                                this.savePhrases(i);
                             },
-                            delPhrase (text) {
-                                const arr = this.phrases.filter((p)=>p !== text);
-                                this.savePhrases(arr);
+                            editPhrase(text) {
+                                const t = String(text || '');
+                                if (!t || this.phraseMulti) return;
+                                this.phraseEdit = t;
+                                if (void 0 !== __webpack_require__.g) {
+                                    __webpack_require__.g.__imeText = t;
+                                    __webpack_require__.g.__imeLabel = '修改快捷语';
+                                    __webpack_require__.g.__imeFor = 'phrase_edit';
+                                    __webpack_require__.g.__imeResult = null;
+                                }
+                                (0, _api.go)('Ime');
+                            },
+                            togglePhraseMulti() {
+                                this.phraseMulti = !this.phraseMulti;
+                                this.phraseSel = [];
+                                this.phraseEdit = '';
+                            },
+                            togglePhraseSel(text) {
+                                const t = String(text || '');
+                                const i = this.phraseSel.indexOf(t);
+                                if (i >= 0) this.phraseSel.splice(i, 1);
+                                else this.phraseSel.push(t);
+                            },
+                            sendPhraseMerged() {
+                                const sel = this.phraseSel.slice();
+                                if (!sel.length) return void (0, _api.toast)('请先勾选快捷语');
+                                const ordered = this.phrases.filter(p => sel.indexOf(p) >= 0);
+                                if (this.sending) return void (0, _api.toast)('正在发送');
+                                for (const t of ordered) this.markPhraseUse(t);
+                                this.phraseMulti = false;
+                                this.phraseSel = [];
+                                this.phraseOpen = false;
+                                this.send(ordered.join(' '));
+                            },
+                            sendPhraseEach() {
+                                const sel = this.phraseSel.slice();
+                                if (!sel.length) return void (0, _api.toast)('请先勾选快捷语');
+                                const ordered = this.phrases.filter(p => sel.indexOf(p) >= 0);
+                                if (this.sending) return void (0, _api.toast)('正在发送');
+                                for (const t of ordered) this.markPhraseUse(t);
+                                this.phraseMulti = false;
+                                this.phraseSel = [];
+                                this.phraseOpen = false;
+                                this.sending = true;
+                                (0, _api.post)('/api/watch/send-batch', {
+                                    conversationId: this.cid,
+                                    texts: ordered
+                                }, (err) => {
+                                    this.sending = false;
+                                    if (err) return void (0, _api.toast)(err.msg || '发送失败');
+                                    this.followBottom = true;
+                                    this.quickRefresh();
+                                    this.scrollBottom();
+                                });
+                            },
+                            delPhraseMulti() {
+                                const sel = this.phraseSel.slice();
+                                if (!sel.length) return void (0, _api.toast)('请先勾选快捷语');
+                                this.savePhrases(this.phrases.filter(p => sel.indexOf(p) < 0));
+                                this.phraseMulti = false;
+                                this.phraseSel = [];
+                                (0, _api.toast)('已删除 ' + sel.length + ' 条');
+                            },
+                            delPhrase(text) {
+                                const i = this.phrases.filter(n => n !== text);
+                                this.savePhrases(i);
                                 (0, _api.toast)('已删除');
                             },
-
-                            /* ── 图片收藏 ── */
+                            loadDraft() {
+                                const self = this;
+                                const cid = String(this.cid || '');
+                                if (!cid) return;
+                                (0, _api.sget)('qq_drafts', (raw) => {
+                                    try {
+                                        const o = JSON.parse(String(raw || '{}'));
+                                        self.drafts = o && typeof o === 'object' && !Array.isArray(o) ? o : {};
+                                        self.draft = String(self.drafts[cid] || '');
+                                    } catch (e) {
+                                        self.drafts = {};
+                                    }
+                                });
+                            },
+                            saveDraft() {
+                                const cid = String(this.cid || '');
+                                if (!cid) return;
+                                this.drafts[cid] = String(this.draft || '');
+                                const keys = Object.keys(this.drafts).filter(k => this.drafts[k]);
+                                if (keys.length > 30) {
+                                    const keep = {};
+                                    keep[cid] = this.drafts[cid];
+                                    keys.filter(k => k !== cid).slice(-29).forEach(k => keep[k] = this.drafts[k]);
+                                    this.drafts = keep;
+                                }
+                                (0, _api.sset)('qq_drafts', JSON.stringify(this.drafts), () => {});
+                            },
+                            /* ── 图片收藏 / 图片最近使用 / 多选发送与删除 ── */
+                            loadImgUse() {
+                                const self = this;
+                                (0, _api.sget)('qq_img_use', (raw) => {
+                                    try {
+                                        const o = JSON.parse(String(raw || '{}'));
+                                        self.imgUse = o && typeof o === 'object' && !Array.isArray(o) ? o : {};
+                                    } catch (e) { self.imgUse = {}; }
+                                    self.refreshImgRecent();
+                                });
+                            },
+                            saveImgUse() {
+                                const keys = Object.keys(this.imgUse);
+                                if (keys.length > 60) {
+                                    keys.sort((a, b) => ((this.imgUse[b] || {}).at || 0) - ((this.imgUse[a] || {}).at || 0));
+                                    const kept = {};
+                                    for (const k of keys.slice(0, 60)) kept[k] = this.imgUse[k];
+                                    this.imgUse = kept;
+                                }
+                                (0, _api.sset)('qq_img_use', JSON.stringify(this.imgUse), () => {});
+                            },
+                            refreshImgRecent() {
+                                const use = this.imgUse || {};
+                                const arr = Object.keys(use).filter(u => use[u] && use[u].at);
+                                arr.sort((a, b) => (use[b].at || 0) - (use[a].at || 0));
+                                this.imgRecent = arr.slice(0, 5);
+                            },
+                            markImgUse(url) {
+                                const u = String(url || '');
+                                if (!u) return;
+                                const cur = this.imgUse[u] || { n: 0, at: 0 };
+                                this.imgUse[u] = { n: (cur.n || 0) + 1, at: Date.now() };
+                                this.saveImgUse();
+                                this.refreshImgRecent();
+                            },
+                            delImgUse(url) {
+                                delete this.imgUse[url];
+                                this.saveImgUse();
+                                this.refreshImgRecent();
+                            },
                             loadFavs () {
                                 const self = this;
                                 (0, _api.sget)('qq_favimgs', (raw)=>{
@@ -6303,6 +6755,7 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                         const arr = JSON.parse(String(raw || '[]'));
                                         self.favImgs = Array.isArray(arr) ? arr.slice(0, 60) : [];
                                     } catch (e) { self.favImgs = []; }
+                                    self.refreshImgRecent();
                                 });
                             },
                             saveFavs (arr) {
@@ -6317,13 +6770,14 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                 const arr = this.favImgs.slice();
                                 if (arr.indexOf(src) < 0) arr.unshift(src);
                                 this.saveFavs(arr);
+                                this.markImgUse(src);
                                 (0, _api.toast)('已收藏图片');
                             },
                             toggleFav () {
                                 this.emojiOpen = false;
                                 this.phraseOpen = false;
                                 this.favOpen = !this.favOpen;
-                                if (this.favOpen) this.loadFavs();
+                                if (this.favOpen) { this.loadFavs(); this.loadImgUse(); }
                             },
                             closeFav () { this.favOpen = false; this.favMulti = false; this.favSel = []; },
                             sendFavImage (url) {
@@ -6339,7 +6793,9 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                 }, (err)=>{
                                     this.sending = false;
                                     if (err) return void (0, _api.toast)(err.msg || '发送图片失败');
+                                    this.markImgUse(url);
                                     this.draft = '';
+                                    this.saveDraft();
                                     this.clearReply();
                                     this.followBottom = true;
                                     this.quickRefresh();
@@ -6357,7 +6813,8 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                             toggleFavSel (url) {
                                 const i = this.favSel.indexOf(url);
                                 if (i >= 0) this.favSel.splice(i, 1);
-                                else this.favSel.push(url);
+                                else if (this.favSel.length < 9) this.favSel.push(url);
+                                else (0, _api.toast)('最多选 9 张');
                             },
                             favSelText (url) {
                                 return this.favSel.indexOf(url) >= 0 ? '✓' : '○';
@@ -6375,14 +6832,62 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                 }, (err)=>{
                                     this.sending = false;
                                     if (err) return void (0, _api.toast)(err.msg || '发送失败');
+                                    for (const u of urls) this.markImgUse(u);
                                     this.favOpen = false;
                                     this.favMulti = false;
                                     this.favSel = [];
                                     this.draft = '';
+                                    this.saveDraft();
                                     this.followBottom = true;
                                     this.quickRefresh();
                                     this.scrollBottom();
                                 });
+                            },
+                            sendFavEach () {
+                                if (!this.favSel || !this.favSel.length) return void (0, _api.toast)('请先选择图片');
+                                if (this.sending) return;
+                                const urls = this.favSel.map((u)=>String(u).replace('/api/watch/media/', '/api/watch/orig/'));
+                                const text = String(this.draft || '').trim();
+                                const self = this;
+                                let idx = 0;
+                                this.sending = true;
+                                const next = () => {
+                                    if (idx >= urls.length) {
+                                        self.sending = false;
+                                        self.favOpen = false;
+                                        self.favMulti = false;
+                                        self.favSel = [];
+                                        self.draft = '';
+                                        self.saveDraft();
+                                        self.followBottom = true;
+                                        self.quickRefresh();
+                                        self.scrollBottom();
+                                        return;
+                                    }
+                                    const u = urls[idx++];
+                                    (0, _api.post)('/api/watch/fav-send', {
+                                        conversationId: self.cid,
+                                        url: u,
+                                        replyTo: self.replyId || null,
+                                        caption: idx === 1 ? text : ''
+                                    }, (err) => {
+                                        if (err) {
+                                            self.sending = false;
+                                            return void (0, _api.toast)(err.msg || '发送失败');
+                                        }
+                                        self.markImgUse(u);
+                                        next();
+                                    });
+                                };
+                                next();
+                            },
+                            delFavMulti () {
+                                const sel = this.favSel.slice();
+                                if (!sel.length) return void (0, _api.toast)('请先选择图片');
+                                this.saveFavs(this.favImgs.filter((u) => sel.indexOf(u) < 0));
+                                this.favMulti = false;
+                                this.favSel = [];
+                                (0, _api.toast)('已删除 ' + sel.length + ' 张');
                             },
 
                             /* ── 消息分享 ── */
@@ -6941,10 +7446,26 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                                         "mrow-inner"
                                                     ],
                                                     style: function() {
-                                                        return __webpack_require__.g.$translateStyle$("height:" + $item.rowH + "px; background-color:" + ($item.hl ? "#16304a" : (_vm_.multiMode && _vm_.isSelected($item.id) ? "#1a2c3a" : "transparent")));
+                                                        return __webpack_require__.g.$translateStyle$("position:relative;height:" + $item.rowH + "px; background-color:" + ($item.hl ? "#16304a" : (_vm_.multiMode && _vm_.isSelected($item.id) ? "#1a2c3a" : "transparent")));
                                                     }
                                                 }
                                             }, [
+                                                aiot.__ci__({
+                                                    __vm__: _vm_,
+                                                    __opts__: { shown: function() { return !!$item.dupBadge; } }
+                                                }, function() {
+                                                    return [
+                                                        aiot.__ce__("div", { __vm__: _vm_, __opts__: {
+                                                            style: function() { return __webpack_require__.g.$translateStyle$("position:absolute;right:8px;top:" + ($item.showName ? 24 : 2) + "px;height:20px;min-width:32px;padding-left:6px;padding-right:6px;background-color:#4a9eff;border-radius:10px;align-items:center;justify-content:center;"); },
+                                                            events: { click: function(evt) { return _vm_.tapDup($item, evt); } }
+                                                        } }, [
+                                                            aiot.__ce__("text", { __vm__: _vm_, __opts__: {
+                                                                style: function() { return __webpack_require__.g.$translateStyle$("font-size:12px;color:#ffffff;font-weight:bold;"); },
+                                                                value: function() { return $item.dupBadge; }
+                                                            } }, [])
+                                                        ])
+                                                    ];
+                                                }),
                                                 aiot.__ci__({
                                                     __vm__: _vm_,
                                                     __opts__: { shown: function() { return _vm_.multiMode; } }
@@ -8271,35 +8792,307 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                     ])
                                 ];
                             }),
-                            /* ── 快捷语浮层 ── */
+                            /* ── 快捷语浮层（最近使用 / 修改 / 多选发送与删除） ── */
                             aiot.__ci__({
                                 __vm__: _vm_,
-                                __opts__: { shown: function() { return _vm_.phraseOpen; } }
+                                __opts__: {
+                                    shown: function() {
+                                        return _vm_.phraseOpen;
+                                    }
+                                }
                             }, function() {
                                 return [
-                                    aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["tool-mask"], events: { click: function(evt) { return _vm_.closePhrase(evt); } } } }, []),
-                                    aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["tool-box"] } }, [
-                                        aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["tool-title"], value: "快捷语" } }, []),
-                                        aiot.__ce__("list", { __vm__: _vm_, __opts__: { classList: ["tool-scroll"], bounces: "true" } }, [
+                                    aiot.__ce__("div", {
+                                        __vm__: _vm_,
+                                        __opts__: {
+                                            classList: ["tool-mask"],
+                                            events: {
+                                                click: function(evt) {
+                                                    return _vm_.closePhrase(evt);
+                                                }
+                                            }
+                                        }
+                                    }, []),
+                                    aiot.__ce__("div", {
+                                        __vm__: _vm_,
+                                        __opts__: {
+                                            classList: ["tool-box"]
+                                        }
+                                    }, [
+                                        aiot.__ce__("div", {
+                                            __vm__: _vm_,
+                                            __opts__: {
+                                                classList: ["tool-row"],
+                                                style: function() {
+                                                    return __webpack_require__.g.$translateStyle$("height:38px");
+                                                }
+                                            }
+                                        }, [
+                                            aiot.__ce__("text", {
+                                                __vm__: _vm_,
+                                                __opts__: {
+                                                    classList: ["tool-row-t"],
+                                                    value: "快捷语"
+                                                }
+                                            }, []),
+                                            aiot.__ce__("text", {
+                                                __vm__: _vm_,
+                                                __opts__: {
+                                                    classList: ["tool-row-x"],
+                                                    value: function() {
+                                                        return _vm_.phraseMulti ? "完成" : "多选";
+                                                    },
+                                                    events: {
+                                                        click: function(evt) {
+                                                            return _vm_.togglePhraseMulti();
+                                                        }
+                                                    }
+                                                }
+                                            }, [])
+                                        ]),
+                                        aiot.__ci__({
+                                            __vm__: _vm_,
+                                            __opts__: {
+                                                shown: function() {
+                                                    return !_vm_.phraseMulti && _vm_.phraseRecent.length > 0;
+                                                }
+                                            }
+                                        }, function() {
+                                            return [aiot.__ce__("text", {
+                                                __vm__: _vm_,
+                                                __opts__: {
+                                                    classList: ["tool-opt"],
+                                                    value: "最近使用"
+                                                }
+                                            }, [])];
+                                        }),
+                                        aiot.__ce__("list", {
+                                            __vm__: _vm_,
+                                            __opts__: {
+                                                classList: ["tool-scroll"],
+                                                bounces: "true"
+                                            }
+                                        }, [
                                             aiot.__cf__({
                                                 __vm__: _vm_,
-                                                __opts__: { exp: function() { return _vm_.phrases; }, key: "$idx", value: "p" }
+                                                __opts__: {
+                                                    exp: function() {
+                                                        return _vm_.phraseMulti ? [] : _vm_.phraseRecent;
+                                                    },
+                                                    key: "$idx",
+                                                    value: "r"
+                                                }
+                                            }, function($idx, r) {
+                                                return [aiot.__ce__("list-item", {
+                                                    __vm__: _vm_,
+                                                    __opts__: {
+                                                        classList: ["tool-row"],
+                                                        style: function() {
+                                                            return __webpack_require__.g.$translateStyle$("height:40px");
+                                                        },
+                                                        events: {
+                                                            click: function(evt) {
+                                                                return _vm_.tapPhrase(r);
+                                                            }
+                                                        }
+                                                    }
+                                                }, [aiot.__ce__("text", {
+                                                    __vm__: _vm_,
+                                                    __opts__: {
+                                                        classList: ["tool-row-t"],
+                                                        value: function() {
+                                                            return "↺ " + r;
+                                                        }
+                                                    }
+                                                }, [])])];
+                                            }),
+                                            aiot.__cf__({
+                                                __vm__: _vm_,
+                                                __opts__: {
+                                                    exp: function() {
+                                                        return _vm_.phrases;
+                                                    },
+                                                    key: "$idx",
+                                                    value: "p"
+                                                }
                                             }, function($idx, p) {
-                                                return [
-                                                    aiot.__ce__("list-item", { __vm__: _vm_, __opts__: { classList: ["tool-row"], style: function() { return __webpack_require__.g.$translateStyle$("height:46px"); }, events: { click: function(evt) { return _vm_.tapPhrase(p); } } } }, [
-                                                        aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["tool-row-t"], value: function() { return p; } } }, []),
-                                                        aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["tool-row-x"], value: "×", events: { click: function(evt) { return _vm_.delPhrase(p); } } } }, [])
-                                                    ])
-                                                ];
+                                                return [aiot.__ce__("list-item", {
+                                                    __vm__: _vm_,
+                                                    __opts__: {
+                                                        classList: ["tool-row"],
+                                                        style: function() {
+                                                            return __webpack_require__.g.$translateStyle$("height:46px");
+                                                        },
+                                                        events: {
+                                                            click: function(evt) {
+                                                                return _vm_.tapPhrase(p);
+                                                            }
+                                                        }
+                                                    }
+                                                }, [
+                                                    aiot.__ci__({
+                                                        __vm__: _vm_,
+                                                        __opts__: {
+                                                            shown: function() {
+                                                                return _vm_.phraseMulti;
+                                                            }
+                                                        }
+                                                    }, function() {
+                                                        return [aiot.__ce__("text", {
+                                                            __vm__: _vm_,
+                                                            __opts__: {
+                                                                classList: ["tool-row-x"],
+                                                                value: function() {
+                                                                    return _vm_.phraseSel.indexOf(p) >= 0 ? "☑" : "☐";
+                                                                }
+                                                            }
+                                                        }, [])];
+                                                    }),
+                                                    aiot.__ce__("text", {
+                                                        __vm__: _vm_,
+                                                        __opts__: {
+                                                            classList: ["tool-row-t"],
+                                                            value: function() {
+                                                                return p;
+                                                            }
+                                                        }
+                                                    }, []),
+                                                    aiot.__ci__({
+                                                        __vm__: _vm_,
+                                                        __opts__: {
+                                                            shown: function() {
+                                                                return !_vm_.phraseMulti;
+                                                            }
+                                                        }
+                                                    }, function() {
+                                                        return [
+                                                            aiot.__ce__("text", {
+                                                                __vm__: _vm_,
+                                                                __opts__: {
+                                                                    classList: ["tool-row-x"],
+                                                                    value: "✎",
+                                                                    events: {
+                                                                        click: function(evt) {
+                                                                            return _vm_.editPhrase(p);
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }, []),
+                                                            aiot.__ce__("text", {
+                                                                __vm__: _vm_,
+                                                                __opts__: {
+                                                                    classList: ["tool-row-x"],
+                                                                    value: "×",
+                                                                    events: {
+                                                                        click: function(evt) {
+                                                                            return _vm_.delPhrase(p);
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }, [])
+                                                        ];
+                                                    })
+                                                ])];
                                             })
                                         ]),
-                                        aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["tool-btn"], events: { click: function(evt) { return _vm_.addPhrase(evt); } } } }, [
-                                            aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["tool-btn-t"], value: "＋ 新增快捷语（用草稿或输入）" } }, [])
-                                        ])
+                                        aiot.__ci__({
+                                            __vm__: _vm_,
+                                            __opts__: {
+                                                shown: function() {
+                                                    return _vm_.phraseMulti;
+                                                }
+                                            }
+                                        }, function() {
+                                            return [
+                                                aiot.__ce__("div", {
+                                                    __vm__: _vm_,
+                                                    __opts__: {
+                                                        classList: ["tool-btn"],
+                                                        events: {
+                                                            click: function(evt) {
+                                                                return _vm_.sendPhraseMerged();
+                                                            }
+                                                        }
+                                                    }
+                                                }, [aiot.__ce__("text", {
+                                                    __vm__: _vm_,
+                                                    __opts__: {
+                                                        classList: ["tool-btn-t"],
+                                                        value: function() {
+                                                            return "合并单条发送(" + _vm_.phraseSel.length + ")";
+                                                        }
+                                                    }
+                                                }, [])]),
+                                                aiot.__ce__("div", {
+                                                    __vm__: _vm_,
+                                                    __opts__: {
+                                                        classList: ["tool-btn"],
+                                                        events: {
+                                                            click: function(evt) {
+                                                                return _vm_.sendPhraseEach();
+                                                            }
+                                                        }
+                                                    }
+                                                }, [aiot.__ce__("text", {
+                                                    __vm__: _vm_,
+                                                    __opts__: {
+                                                        classList: ["tool-btn-t"],
+                                                        value: "逐条发送"
+                                                    }
+                                                }, [])]),
+                                                aiot.__ce__("div", {
+                                                    __vm__: _vm_,
+                                                    __opts__: {
+                                                        classList: ["tool-opt"],
+                                                        events: {
+                                                            click: function(evt) {
+                                                                return _vm_.delPhraseMulti();
+                                                            }
+                                                        }
+                                                    }
+                                                }, [aiot.__ce__("text", {
+                                                    __vm__: _vm_,
+                                                    __opts__: {
+                                                        classList: ["tool-opt-on"],
+                                                        value: "批量删除所选"
+                                                    }
+                                                }, [])])
+                                            ];
+                                        }),
+                                        aiot.__ci__({
+                                            __vm__: _vm_,
+                                            __opts__: {
+                                                shown: function() {
+                                                    return !_vm_.phraseMulti;
+                                                }
+                                            }
+                                        }, function() {
+                                            return [
+                                                aiot.__ce__("div", {
+                                                    __vm__: _vm_,
+                                                    __opts__: {
+                                                        classList: ["tool-btn"],
+                                                        events: {
+                                                            click: function(evt) {
+                                                                return _vm_.addPhrase();
+                                                            }
+                                                        }
+                                                    }
+                                                }, [aiot.__ce__("text", {
+                                                    __vm__: _vm_,
+                                                    __opts__: {
+                                                        classList: ["tool-btn-t"],
+                                                        value: function() {
+                                                            return _vm_.phraseEdit ? "✓ 保存修改" : "＋ 新增快捷语（用草稿或输入）";
+                                                        }
+                                                    }
+                                                }, [])])
+                                            ];
+                                        })
                                     ])
                                 ];
                             }),
-                            /* ── 图片收藏浮层 ── */
+                            /* ── 图片收藏浮层（最近使用 / 多选发送与删除） ── */
                             aiot.__ci__({
                                 __vm__: _vm_,
                                 __opts__: { shown: function() { return _vm_.favOpen; } }
@@ -8307,8 +9100,26 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                 return [
                                     aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["tool-mask"], events: { click: function(evt) { return _vm_.closeFav(evt); } } } }, []),
                                     aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["tool-box"] } }, [
-                                        aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["tool-title"], value: function() { return _vm_.favMulti ? '多选：点图片选中（最多9张）' : '收藏图片（点标题开多选）'; }, events: { click: function(evt) { return _vm_.toggleFavMulti(); } } } }, []),
+                                        aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["tool-title"], value: function() { return _vm_.favMulti ? '多选：点图片选中（最多9张）' : '图片（点标题开多选）'; }, events: { click: function(evt) { return _vm_.toggleFavMulti(); } } } }, []),
+                                        aiot.__ci__({
+                                            __vm__: _vm_,
+                                            __opts__: { shown: function() { return !_vm_.favMulti && _vm_.imgRecent.length > 0; } }
+                                        }, function() {
+                                            return [aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["tool-opt"], value: "最近使用" } }, [])];
+                                        }),
                                         aiot.__ce__("list", { __vm__: _vm_, __opts__: { classList: ["tool-scroll"], bounces: "true" } }, [
+                                            aiot.__cf__({
+                                                __vm__: _vm_,
+                                                __opts__: { exp: function() { return _vm_.favMulti ? [] : _vm_.imgRecent; }, key: "$idx", value: "r" }
+                                            }, function($idx, r) {
+                                                return [
+                                                    aiot.__ce__("list-item", { __vm__: _vm_, __opts__: { classList: ["tool-row"], style: function() { return __webpack_require__.g.$translateStyle$("height:60px"); }, events: { click: function(evt) { return _vm_.sendFavImage(r); } } } }, [
+                                                        aiot.__ce__("image", { __vm__: _vm_, __opts__: { classList: ["tool-thumb"], src: function() { return r; } } }, []),
+                                                        aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["tool-row-t"], value: "↺ 最近使用" } }, []),
+                                                        aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["tool-row-x"], value: '×', events: { click: function(evt) { return _vm_.delImgUse(r); } } } }, [])
+                                                    ])
+                                                ];
+                                            }),
                                             aiot.__cf__({
                                                 __vm__: _vm_,
                                                 __opts__: { exp: function() { return _vm_.favImgs; }, key: "$idx", value: "u" }
@@ -8328,7 +9139,13 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                         }, function() {
                                             return [
                                                 aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["tool-btn"], events: { click: function(evt) { return _vm_.sendFavMulti(); } } } }, [
-                                                    aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["tool-btn-t"], value: function() { return '发送选中(' + _vm_.favSel.length + ') · 含文字'; } } }, [])
+                                                    aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["tool-btn-t"], value: function() { return '合并单条发送(' + _vm_.favSel.length + ')'; } } }, [])
+                                                ]),
+                                                aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["tool-btn"], events: { click: function(evt) { return _vm_.sendFavEach(); } } } }, [
+                                                    aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["tool-btn-t"], value: function() { return '逐条发送(' + _vm_.favSel.length + ')'; } } }, [])
+                                                ]),
+                                                aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["tool-opt"], events: { click: function(evt) { return _vm_.delFavMulti(); } } } }, [
+                                                    aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["tool-opt-on"], value: function() { return '删除所选(' + _vm_.favSel.length + ')'; } } }, [])
                                                 ])
                                             ];
                                         }),
@@ -8374,30 +9191,50 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                     ])
                                 ];
                             }),
-                            /* ── 多选操作条 ── */
+                            /* ── 多选操作条（部分复制/AI总结/翻译/复制/复读/连续发送/截图/转发/删除/撤回/取消） ── */
                             aiot.__ci__({
                                 __vm__: _vm_,
                                 __opts__: { shown: function() { return _vm_.multiMode; } }
                             }, function() {
+                                function mb(label, fn, color) {
+                                    return aiot.__ce__("div", { __vm__: _vm_, __opts__: {
+                                        classList: ["multi-btn"],
+                                        style: function() { return __webpack_require__.g.$translateStyle$("height:30px;padding-left:6px;padding-right:6px;margin-left:2px;margin-right:2px"); },
+                                        events: { click: function(evt) { return fn.call(_vm_, evt); } }
+                                    } }, [
+                                        aiot.__ce__("text", { __vm__: _vm_, __opts__: {
+                                            classList: ["multi-btn-t"],
+                                            style: function() { return __webpack_require__.g.$translateStyle$("font-size:13px;color:" + (color || "#70b7ff")); },
+                                            value: label
+                                        } }, [])
+                                    ]);
+                                }
+                                function row(items) {
+                                    return aiot.__ce__("div", { __vm__: _vm_, __opts__: {
+                                        style: function() { return __webpack_require__.g.$translateStyle$("width:100%;height:34px;flex-direction:row;align-items:center;justify-content:space-around"); }
+                                    } }, items);
+                                }
                                 return [
-                                    aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["multi-bar"] } }, [
-                                        aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["multi-btn"], style: function() { return __webpack_require__.g.$translateStyle$("padding-left:8px;padding-right:8px"); }, events: { click: function(evt) { return _vm_.aiSummarize(); } } } }, [
-                                            aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["multi-btn-t"], value: "AI总结" } }, [])
+                                    aiot.__ce__("div", { __vm__: _vm_, __opts__: {
+                                        classList: ["multi-bar"],
+                                        style: function() { return __webpack_require__.g.$translateStyle$("height:112px;flex-direction:column;justify-content:center;padding-top:4px;padding-bottom:4px"); }
+                                    } }, [
+                                        row([
+                                            mb("部分复制", _vm_.doMultiPartialCopy),
+                                            mb("AI总结", _vm_.aiSummarize),
+                                            mb("翻译", _vm_.doMultiTranslate),
+                                            mb("复制", _vm_.doMultiCopy)
                                         ]),
-                                        aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["multi-btn"], style: function() { return __webpack_require__.g.$translateStyle$("padding-left:8px;padding-right:8px"); }, events: { click: function(evt) { return _vm_.multiScreenshot(); } } } }, [
-                                            aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["multi-btn-t"], value: "截图" } }, [])
+                                        row([
+                                            mb("复读", _vm_.doMultiRepeat),
+                                            mb("连续发送", _vm_.doMultiRepeatBatchInput),
+                                            mb("截图", _vm_.multiScreenshot),
+                                            mb("转发", _vm_.multiForward)
                                         ]),
-                                        aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["multi-btn"], style: function() { return __webpack_require__.g.$translateStyle$("padding-left:8px;padding-right:8px"); }, events: { click: function(evt) { return _vm_.multiForward(); } } } }, [
-                                            aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["multi-btn-t"], value: "转发" } }, [])
-                                        ]),
-                                        aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["multi-btn"], style: function() { return __webpack_require__.g.$translateStyle$("padding-left:8px;padding-right:8px"); }, events: { click: function(evt) { return _vm_.doDelete(); } } } }, [
-                                            aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["multi-btn-t"], value: "删除" } }, [])
-                                        ]),
-                                        aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["multi-btn"], style: function() { return __webpack_require__.g.$translateStyle$("padding-left:8px;padding-right:8px"); }, events: { click: function(evt) { return _vm_.doRecall(); } } } }, [
-                                            aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["multi-btn-t"], value: "撤回" } }, [])
-                                        ]),
-                                        aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["multi-btn"], style: function() { return __webpack_require__.g.$translateStyle$("padding-left:8px;padding-right:8px"); }, events: { click: function(evt) { return _vm_.cancelMulti(); } } } }, [
-                                            aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["multi-btn-t"], value: "取消" } }, [])
+                                        row([
+                                            mb("删除", _vm_.doDelete, "#ff8b8b"),
+                                            mb("撤回", _vm_.doRecall, "#ffd580"),
+                                            mb("取消", _vm_.cancelMulti, "#cccccc")
                                         ])
                                     ])
                                 ];
@@ -8465,6 +9302,56 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                             aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["tool-btn-t"], value: "发送这条回复" } }, [])
                                         ]),
                                         aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["tool-btn"], events: { click: function(evt) { return _vm_.closeAiReply(evt); } } } }, [
+                                            aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["tool-btn-t"], value: "关闭" } }, [])
+                                        ])
+                                    ])
+                                ];
+                            }),
+                            /* ── 部分复制浮层 ── */
+                            aiot.__ci__({
+                                __vm__: _vm_,
+                                __opts__: { shown: function() { return _vm_.copyOpen; } }
+                            }, function() {
+                                return [
+                                    aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["tool-mask"], events: { click: function(evt) { return _vm_.closePartialCopy(evt); } } } }, []),
+                                    aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["tool-box"] } }, [
+                                        aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["tool-title"], value: function() { return _vm_.copyTitle || '部分复制'; } } }, []),
+                                        aiot.__ce__("text", { __vm__: _vm_, __opts__: {
+                                            classList: ["tool-row-t"],
+                                            style: function() { return __webpack_require__.g.$translateStyle$("font-size:12px;color:#999999;lines:1"); },
+                                            value: function() { return '点选要复制的片段（已选 ' + (_vm_.copySelected || []).length + ' 段）'; }
+                                        } }, []),
+                                        aiot.__ce__("list", { __vm__: _vm_, __opts__: { classList: ["tool-scroll"], bounces: "true" } }, [
+                                            aiot.__cf__({
+                                                __vm__: _vm_,
+                                                __opts__: { exp: function() { return _vm_.copyPieces; }, key: "$idx", value: "p" }
+                                            }, function($idx, p) {
+                                                return [
+                                                    aiot.__ce__("list-item", { __vm__: _vm_, __opts__: {
+                                                        classList: ["tool-opt"],
+                                                        style: function() {
+                                                            var on = (_vm_.copySelected || []).indexOf(p.i) >= 0;
+                                                            return __webpack_require__.g.$translateStyle$("height:40px;background-color:" + (on ? "#1f4f7a" : "#262626") + ";color:" + (on ? "#ffffff" : "#dddddd"));
+                                                        },
+                                                        events: { click: function(evt) { return _vm_.toggleCopyPiece(p.i, evt); } }
+                                                    } }, [
+                                                        aiot.__ce__("text", { __vm__: _vm_, __opts__: {
+                                                            classList: ["tool-row-t"],
+                                                            style: function() { return __webpack_require__.g.$translateStyle$("font-size:14px;lines:1"); },
+                                                            value: function() { var on = (_vm_.copySelected || []).indexOf(p.i) >= 0; return (on ? '✓ ' : '') + p.text; }
+                                                        } }, [])
+                                                    ])
+                                                ];
+                                            })
+                                        ]),
+                                        aiot.__ce__("div", { __vm__: _vm_, __opts__: {
+                                            classList: ["tool-btn"],
+                                            style: function() { return __webpack_require__.g.$translateStyle$("background-color:#4a9eff"); },
+                                            events: { click: function(evt) { return _vm_.commitPartialCopy(evt); } }
+                                        } }, [
+                                            aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["tool-btn-t"], value: "复制所选片段" } }, [])
+                                        ]),
+                                        aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["tool-btn"], events: { click: function(evt) { return _vm_.closePartialCopy(evt); } } } }, [
                                             aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["tool-btn-t"], value: "关闭" } }, [])
                                         ])
                                     ])
@@ -8854,6 +9741,12 @@ export default function(global, globalThis, window, $app_exports$, $app_evaluate
                                                 __opts__: { shown: function() { return _vm_.menuCanRepeat; } }
                                             }, function() {
                                                 return [
+                                                    aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["menu-btn"], events: { click: function(evt) { return _vm_.doCopyOne(evt); } } } }, [
+                                                        aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["menu-btn-t"], value: "复制" } }, [])
+                                                    ]),
+                                                    aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["menu-btn"], events: { click: function(evt) { return _vm_.doPartialCopyOne(evt); } } } }, [
+                                                        aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["menu-btn-t"], value: "部分复制" } }, [])
+                                                    ]),
                                                     aiot.__ce__("div", { __vm__: _vm_, __opts__: { classList: ["menu-btn"], events: { click: function(evt) { return _vm_.doAiReplyInput(evt); } } } }, [
                                                         aiot.__ce__("text", { __vm__: _vm_, __opts__: { classList: ["menu-btn-t"], value: "AI回复(自定义上下文)" } }, [])
                                                     ]),

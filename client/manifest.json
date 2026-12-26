@@ -1,8 +1,8 @@
 {
   "package": "com.qqrt.band",
   "name": "QQRT",
-  "versionName": "4.14.51",
-  "versionCode": 151,
+  "versionName": "4.14.54",
+  "versionCode": 154,
   "icon": "/common/icon.png",
   "minAPILevel": 1,
   "deviceTypeList": [
