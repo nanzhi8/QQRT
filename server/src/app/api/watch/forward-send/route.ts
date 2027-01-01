@@ -14,7 +14,7 @@ export const dynamic = "force-dynamic";
  * 一样拉到，点击后用 GET /api/watch/forward?messageId= 展开查看子消息。
  *
  * body: { conversationId, items: [{out,name,text,time}], title? }
- * - items 最多 60 条，单条正文最多 500 字，防止手表端 UI 过载。
+ * - items 最多 60 条，保留每条消息的完整正文。
  * - 不直接调用 QQ 平台发送「合并转发」——官方机器人没有主动发合并转发的能力，
  *   合并记录以本地卡片形式落库，等价于 QQ 客户端里的「合并转发聊天记录」。
  */
@@ -52,7 +52,7 @@ function cleanNested(raw: unknown, depth = 0): Record<string, unknown>[] {
     const it = (n && typeof n === "object" ? n : {}) as ForwardItem;
     return {
       name: String(it.name || it.sender || "").slice(0, 24),
-      text: String(it.text || "").slice(0, 500),
+      text: String(it.text || ""),
       msgType: String(it.msgType || "").slice(0, 24),
       attachments: (Array.isArray(it.attachments) ? it.attachments : []).slice(0, 6).map(cleanAtt).filter(Boolean),
     };
@@ -79,7 +79,7 @@ export async function POST(req: Request) {
         return {
           out: !!it?.out,
           name: String(it?.name || it?.sender || (it?.out ? "我" : "对方")).slice(0, 24),
-          text: String(it?.text || "").slice(0, 500),
+          text: String(it?.text || ""),
           time: String(it?.time || "").slice(0, 24),
           msgType: String(it?.msgType || "").slice(0, 24),
           attachments: atts,
